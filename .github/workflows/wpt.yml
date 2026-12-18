@@ -29,7 +29,7 @@ on:
   workflow_dispatch:
     inputs:
       harness-chunks:
-        description: In-process chunk jobs; each runs 12 shards on 3 harness processes.
+        description: In-process chunk jobs; each runs 12 shards on 2 harness processes.
         type: string
         default: "6"
       webdriver-chunks:
@@ -51,7 +51,7 @@ permissions:
 
 concurrency:
   group: wpt-${{ github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'full-wpt' && format('-ignore-{0}', github.run_id) || '' }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_INCREMENTAL: "0"

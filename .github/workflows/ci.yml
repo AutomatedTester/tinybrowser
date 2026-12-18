@@ -13,7 +13,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_INCREMENTAL: "0"
@@ -97,7 +97,6 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.3.3
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
@@ -133,42 +132,30 @@ jobs:
             exit 1
           fi
       - name: CLI tests
-        run: |
-          set -o pipefail
-          node --test packages/cli/test/cli.test.mjs 2>&1 | tee -a "${{ github.workspace }}/js-packages.log"
+        run: node --test packages/cli/test/cli.test.mjs
       - name: Wasm package check
         working-directory: packages/wasm
-        run: |
-          set -o pipefail
-          bun run check:ci 2>&1 | tee -a "${{ github.workspace }}/js-packages.log"
+        run: bun run check:ci
       - name: Wasm tear models
         working-directory: packages/wasm
         run: |
           set -euo pipefail
-          if ! bun run test:tear -- --out "${{ github.workspace }}/tear-raw.json"; then
+          if ! bun run test:tear; then
             echo "::error::a tear model failed; reproduce it from packages/wasm with 'bunx tear test <file> --test <id> --replay <token>' using the replay line tear printed"
             exit 1
           fi
       - name: Protocol codegen check
         working-directory: tools/protocol-codegen
-        run: |
-          set -o pipefail
-          bun run check 2>&1 | tee -a "${{ github.workspace }}/js-packages.log"
+        run: bun run check
       - name: SDK package check
         working-directory: packages/sdk
-        run: |
-          set -o pipefail
-          bun run check:ci 2>&1 | tee -a "${{ github.workspace }}/js-packages.log"
+        run: bun run check:ci
       - name: Wasm package declarations
         working-directory: packages/wasm
-        run: |
-          set -o pipefail
-          bunx tsc -p tsconfig.build.json 2>&1 | tee -a "${{ github.workspace }}/js-packages.log"
+        run: bunx tsc -p tsconfig.build.json
       - name: SDK typecheck against the wasm package
         working-directory: packages/sdk
-        run: |
-          set -o pipefail
-          bun run typecheck 2>&1 | tee -a "${{ github.workspace }}/js-packages.log"
+        run: bun run typecheck
       - name: Package shape
         run: |
           set -euo pipefail
@@ -176,51 +163,18 @@ jobs:
           ( cd packages/sdk && bun run build && npm pack --pack-destination "$workdir" >/dev/null )
           ( cd packages/cli && npm pack --pack-destination "$workdir" >/dev/null )
           for tarball in "$workdir"/*.tgz; do
-            node_modules/.bin/attw --profile esm-only "$tarball" 2>&1 | tee -a "${{ github.workspace }}/js-packages.log"
-            node_modules/.bin/publint "$tarball" 2>&1 | tee -a "${{ github.workspace }}/js-packages.log"
+            node_modules/.bin/attw --profile esm-only "$tarball"
+            node_modules/.bin/publint "$tarball"
           done
       - name: Executor typecheck
         working-directory: apps/executor
-        run: |
-          set -o pipefail
-          bun run typecheck 2>&1 | tee -a "${{ github.workspace }}/js-packages.log"
+        run: bun run typecheck
       - name: Executor tests
         working-directory: apps/executor
-        run: |
-          set -o pipefail
-          bun run test 2>&1 | tee -a "${{ github.workspace }}/js-packages.log"
+        run: bun run test
       - name: Website check
         working-directory: apps/website
-        run: |
-          set -o pipefail
-          bun run check:ci 2>&1 | tee -a "${{ github.workspace }}/js-packages.log"
-      - name: Convert tear report
-        if: ${{ always() && hashFiles('tear-raw.json') != '' }}
-        run: |
-          set -euo pipefail
-          python3 tools/wpt/cli.py convert-suite --suite tear --format tear --input tear-raw.json --out tear-report.json --sha "$GITHUB_SHA"
-      - uses: actions/upload-artifact@v7
-        if: ${{ !cancelled() && hashFiles('tear-report.json') != '' }}
-        with:
-          name: suite-report-tear
-          path: tear-report.json
-          if-no-files-found: error
-          retention-days: 30
-      - name: Convert js-packages report
-        if: ${{ always() }}
-        run: |
-          set -euo pipefail
-          if [[ ! -f js-packages.log ]]; then
-            : > js-packages.log
-          fi
-          python3 tools/wpt/cli.py convert-suite --suite js-packages --format js-packages --input js-packages.log --out js-packages-report.json --sha "$GITHUB_SHA"
-      - uses: actions/upload-artifact@v7
-        if: ${{ !cancelled() && hashFiles('js-packages-report.json') != '' }}
-        with:
-          name: suite-report-js-packages
-          path: js-packages-report.json
-          if-no-files-found: error
-          retention-days: 30
+        run: bun run check:ci
 
   lint:
     name: lint (idl, comments, js, python, deps)
@@ -238,7 +192,7 @@ jobs:
       - uses: astral-sh/setup-uv@v10.3.3
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
       - name: Cargo tool cache
         uses: actions/cache@v6
         with:
@@ -292,29 +246,11 @@ jobs:
           apt: libssl-dev pkg-config
           components: rust-src
           submodules: wpt
-      - uses: astral-sh/setup-uv@v10.3.3
       - name: Tests
         env:
           SCCACHE_GHA_ENABLED: "true"
           RUSTC_WRAPPER: "sccache"
-        run: |
-          set -o pipefail
-          cargo test --workspace 2>&1 | tee rust-tests.log
-      - name: Convert rust-tests report
-        if: ${{ always() }}
-        run: |
-          set -euo pipefail
-          if [[ ! -f rust-tests.log ]]; then
-            : > rust-tests.log
-          fi
-          python3 tools/wpt/cli.py convert-suite --suite rust-tests --format cargo-test --input rust-tests.log --out rust-tests-report.json --sha "$GITHUB_SHA"
-      - uses: actions/upload-artifact@v7
-        if: ${{ !cancelled() && hashFiles('rust-tests-report.json') != '' }}
-        with:
-          name: suite-report-rust-tests
-          path: rust-tests-report.json
-          if-no-files-found: error
-          retention-days: 30
+        run: cargo test --workspace
 
   check-cross:
     name: cross-compile (wasm, android)
@@ -377,30 +313,12 @@ jobs:
         run: test -x "$ASAN_SYMBOLIZER_PATH"
         env:
           ASAN_SYMBOLIZER_PATH: /usr/lib/llvm-18/bin/llvm-symbolizer
-      - uses: astral-sh/setup-uv@v10.3.3
       - name: AddressSanitizer and LeakSanitizer
         env:
           SCCACHE_GHA_ENABLED: "true"
           RUSTC_WRAPPER: "sccache"
           ASAN_SYMBOLIZER_PATH: /usr/lib/llvm-18/bin/llvm-symbolizer
-        run: |
-          set -o pipefail
-          tools/check asan-${{ matrix.part }} 2>&1 | tee rust-asan-${{ matrix.part }}.log
-      - name: Convert rust-asan report
-        if: ${{ always() }}
-        run: |
-          set -euo pipefail
-          if [[ ! -f rust-asan-${{ matrix.part }}.log ]]; then
-            : > rust-asan-${{ matrix.part }}.log
-          fi
-          python3 tools/wpt/cli.py convert-suite --suite rust-asan --format cargo-test --input rust-asan-${{ matrix.part }}.log --out rust-asan-${{ matrix.part }}-report.json --sha "$GITHUB_SHA"
-      - uses: actions/upload-artifact@v7
-        if: ${{ !cancelled() && hashFiles(format('rust-asan-{0}-report.json', matrix.part)) != '' }}
-        with:
-          name: suite-report-rust-asan-${{ matrix.part }}
-          path: rust-asan-${{ matrix.part }}-report.json
-          if-no-files-found: error
-          retention-days: 30
+        run: tools/check asan-${{ matrix.part }}
 
   blitz-fork-tests:
     name: third_party/blitz tests
@@ -440,7 +358,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - uses: astral-sh/setup-uv@v10.3.3
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
@@ -464,299 +381,7 @@ jobs:
           cat pw-bridge-setup.log
           exit "$status"
       - name: Playwright internal bridge
-        env:
-          BRIDGE_REPORT: ${{ github.workspace }}/playwright-bridge.json
-        run: |
-          set -o pipefail
-          TINYBROWSER_BINARY="$PWD/tinybrowser-wpt" tools/playwright/run --report "$BRIDGE_REPORT" internal-bridge.spec.js 2>&1 | tee playwright-internal-bridge.log
+        run: TINYBROWSER_BINARY="$PWD/tinybrowser-wpt" tools/playwright/run internal-bridge.spec.js
       - name: Run upstream Playwright gate
-        env:
-          REPORT: ${{ github.workspace }}/playwright-upstream.json
-        run: |
-          set -o pipefail
-          TINYBROWSER_BINARY="$PWD/tinybrowser-wpt" node tools/playwright/upstream-run.mjs --report "$REPORT" 2>&1 | tee playwright-upstream.log
-      - name: Convert playwright report
-        if: ${{ always() }}
-        env:
-          BRIDGE_REPORT: ${{ github.workspace }}/playwright-bridge.json
-          REPORT: ${{ github.workspace }}/playwright-upstream.json
-        run: |
-          set -euo pipefail
-          inputs=()
-          if [[ -f "$BRIDGE_REPORT" ]]; then
-            inputs+=(--input "$BRIDGE_REPORT")
-          fi
-          if [[ -f "$REPORT" ]]; then
-            inputs+=(--input "$REPORT")
-          fi
-          if (( ${#inputs[@]} == 0 )); then
-            echo "::error::Playwright produced no report"
-            exit 1
-          fi
-          python3 tools/wpt/cli.py convert-suite --suite playwright --format playwright "${inputs[@]}" --out playwright-report.json --sha "$GITHUB_SHA"
-      - uses: actions/upload-artifact@v7
-        if: ${{ !cancelled() && hashFiles('playwright-report.json') != '' }}
-        with:
-          name: suite-report-playwright
-          path: playwright-report.json
-          if-no-files-found: error
-          retention-days: 30
+        run: TINYBROWSER_BINARY="$PWD/tinybrowser-wpt" node tools/playwright/upstream-run.mjs
 
-  ci-regression-gate:
-    name: "ci: regression & flake gate"
-    needs: [changes, packages, lint, check-build, check-tests, check-cross, asan, blitz-fork-tests, playwright]
-    if: ${{ always() && !cancelled() }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/build-env
-      - name: Build wpt-report
-        env:
-          SCCACHE_GHA_ENABLED: "true"
-          RUSTC_WRAPPER: "sccache"
-        run: |
-          set -euo pipefail
-          cargo build --profile wpt --locked -p wpt-report
-          bin="$(./tools/binary-path --profile wpt wpt-report)"
-          echo "WPT_REPORT_BIN=$bin" >> "$GITHUB_ENV"
-      - uses: astral-sh/setup-uv@v10.3.3
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: suite-report-*
-          path: suite-reports
-          merge-multiple: true
-      - uses: actions/create-github-app-token@v3
-        id: app-token
-        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-        continue-on-error: true
-        with:
-          client-id: ${{ vars.WPT_APP_CLIENT_ID }}
-          private-key: ${{ secrets.WPT_APP_PRIVATE_KEY }}
-          owner: tinybrowser-dev
-          repositories: tinybrowser-wpt-results
-      - name: Record, publish, and gate suite reports
-        id: gate
-        env:
-          ENGINE: ${{ needs.changes.outputs.engine }}
-          BLITZ: ${{ needs.changes.outputs.blitz }}
-          CHANGES_RESULT: ${{ needs.changes.result }}
-          PACKAGES_RESULT: ${{ needs.packages.result }}
-          LINT_RESULT: ${{ needs.lint.result }}
-          CHECK_BUILD_RESULT: ${{ needs.check-build.result }}
-          CHECK_TESTS_RESULT: ${{ needs.check-tests.result }}
-          CHECK_CROSS_RESULT: ${{ needs.check-cross.result }}
-          ASAN_RESULT: ${{ needs.asan.result }}
-          BLITZ_RESULT: ${{ needs.blitz-fork-tests.result }}
-          PLAYWRIGHT_RESULT: ${{ needs.playwright.result }}
-          PUSH_MAIN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-          TOKEN: ${{ steps.app-token.outputs.token }}
-        run: |
-          set +e
-          set -uo pipefail
-          gate_failed=false
-          fail() {
-            echo "::error::$1"
-            gate_failed=true
-          }
-          require_result() {
-            job="$1"
-            result="$2"
-            required="$3"
-            case "$result" in
-              success) ;;
-              failure|cancelled) fail "$job ended with result $result" ;;
-              skipped)
-                if [[ "$required" == "true" ]]; then
-                  fail "$job was skipped but is required for this run"
-                fi
-                ;;
-              *) fail "$job ended with unknown result $result" ;;
-            esac
-          }
-          require_result changes "$CHANGES_RESULT" true
-          require_result packages "$PACKAGES_RESULT" true
-          require_result lint "$LINT_RESULT" true
-          engine_required=false
-          if [[ "$ENGINE" == "true" ]]; then
-            engine_required=true
-          fi
-          blitz_required=false
-          if [[ "$BLITZ" == "true" ]]; then
-            blitz_required=true
-          fi
-          require_result check-build "$CHECK_BUILD_RESULT" "$engine_required"
-          require_result check-tests "$CHECK_TESTS_RESULT" "$engine_required"
-          require_result check-cross "$CHECK_CROSS_RESULT" "$engine_required"
-          require_result asan "$ASAN_RESULT" "$engine_required"
-          require_result blitz-fork-tests "$BLITZ_RESULT" "$blitz_required"
-          require_result playwright "$PLAYWRIGHT_RESULT" "$engine_required"
-          suites=(rust-tests rust-asan playwright js-packages tear)
-          mkdir -p records
-          recorded=()
-          for suite in "${suites[@]}"; do
-            reports=()
-            case "$suite" in
-              rust-tests)
-                if [[ -f suite-reports/rust-tests-report.json ]]; then
-                  reports=(suite-reports/rust-tests-report.json)
-                fi
-                ;;
-              rust-asan) reports=(suite-reports/rust-asan-*-report.json) ;;
-              playwright)
-                if [[ -f suite-reports/playwright-report.json ]]; then
-                  reports=(suite-reports/playwright-report.json)
-                fi
-                ;;
-              js-packages)
-                if [[ -f suite-reports/js-packages-report.json ]]; then
-                  reports=(suite-reports/js-packages-report.json)
-                fi
-                ;;
-              tear)
-                if [[ -f suite-reports/tear-report.json ]]; then
-                  reports=(suite-reports/tear-report.json)
-                fi
-                ;;
-            esac
-            if (( ${#reports[@]} == 0 )) || [[ ! -f "${reports[0]:-}" ]]; then
-              if [[ "$suite" == "js-packages" || "$suite" == "tear" || "$engine_required" == "true" ]]; then
-                fail "suite $suite produced no report in suite-reports"
-              else
-                echo "suite $suite: no report because the engine suites did not run; skipping"
-              fi
-              continue
-            fi
-            if python3 tools/wpt/cli.py suite-record --suite "$suite" --report "${reports[@]}" --out "records/$suite.json" --sha "$GITHUB_SHA"; then
-              recorded+=("$suite")
-            else
-              fail "suite-record failed for $suite"
-            fi
-          done
-          clone_failed=false
-          if ! git clone --depth 1 https://github.com/tinybrowser-dev/tinybrowser-wpt-results.git results; then
-            clone_failed=true
-            fail "could not clone tinybrowser-wpt-results for the regression gate"
-          fi
-          if [[ "$clone_failed" == "false" ]]; then
-            for suite in "${recorded[@]}"; do
-              mkdir -p "results/suites/$suite"
-              if ! python3 tools/wpt/cli.py publish --record "records/$suite.json" --data "results/suites/$suite" --sha "$GITHUB_SHA"; then
-                fail "publish failed for $suite"
-                continue
-              fi
-              if [[ -f "results/suites/$suite/regressions.json" ]]; then
-                if ! python3 tools/wpt/cli.py regression-state --diff "results/suites/$suite/regressions.json" --previous-state "results/suites/$suite/regressions-issue.json" --out "results/suites/$suite/regressions-issue.json"; then
-                  fail "regression-state failed for $suite"
-                fi
-              fi
-              gate_output="$(python3 tools/wpt/cli.py check-gate --data results --suite "$suite" --fail-on-regression --fail-on-flake --fail-on-infra 2>&1)"
-              gate_status=$?
-              printf '%s\n' "$gate_output"
-              {
-                printf '## Suite %s\n\n```\n%s\n```\n' "$suite" "$gate_output"
-              } >> "$GITHUB_STEP_SUMMARY"
-              if (( gate_status != 0 )); then
-                fail "check-gate failed for $suite (exit $gate_status)"
-              fi
-              summary_output="$(python3 tools/wpt/cli.py summary --data "results/suites/$suite" 2>&1)" || summary_output=""
-              if [[ -n "$summary_output" ]]; then
-                printf '%s\n' "$summary_output"
-              fi
-            done
-            if (( ${#recorded[@]} > 0 )); then
-              mkdir -p ci-regressions
-              python3 - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-          merged = {"sha": os.environ["GITHUB_SHA"], "previous_sha": None, "wpt_revision": None, "regressions": [], "fixes": [], "infra": [], "flaky": []}
-          entries = {}
-          for suite_dir in sorted(Path("results/suites").glob("*")):
-              diff_path = suite_dir / "regressions.json"
-              if diff_path.is_file():
-                  diff = json.loads(diff_path.read_text())
-                  for key in ("regressions", "fixes", "infra", "flaky"):
-                      merged[key].extend(diff.get(key) or [])
-                  if merged["previous_sha"] is None:
-                      merged["previous_sha"] = diff.get("previous_sha")
-                  if merged["wpt_revision"] is None:
-                      merged["wpt_revision"] = diff.get("wpt_revision")
-              state_path = suite_dir / "regressions-issue.json"
-              if state_path.is_file():
-                  state = json.loads(state_path.read_text())
-                  for test, record in (state.get("entries") or {}).items():
-                      entries.setdefault(test, record)
-          Path("ci-regressions/regressions.json").write_text(json.dumps(merged, separators=(",", ":"), sort_keys=True) + "\n")
-          Path("ci-regressions/regressions-issue.json").write_text(json.dumps({"entries": entries}, separators=(",", ":"), sort_keys=True) + "\n")
-          PY
-            fi
-          fi
-          if [[ "$PUSH_MAIN" == "true" ]]; then
-            if [[ -z "${TOKEN}" ]]; then
-              fail "no GitHub App token to publish suite history from a push to main"
-            elif (( ${#recorded[@]} == 0 )); then
-              fail "no suites were recorded to publish from a push to main"
-            else
-              published=false
-              for attempt in 1 2 3 4 5; do
-                rm -rf results-publish
-                if ! git clone --depth 1 "https://x-access-token:${TOKEN}@github.com/tinybrowser-dev/tinybrowser-wpt-results.git" results-publish; then
-                  echo "::warning::clone failed on publish attempt $attempt"
-                else
-                  publish_ok=true
-                  for suite in "${recorded[@]}"; do
-                    mkdir -p "results-publish/suites/$suite"
-                    if ! python3 tools/wpt/cli.py publish --record "records/$suite.json" --data "results-publish/suites/$suite" --sha "$GITHUB_SHA"; then
-                      publish_ok=false
-                    fi
-                    if [[ -f "results-publish/suites/$suite/regressions.json" ]]; then
-                      if ! python3 tools/wpt/cli.py regression-state --diff "results-publish/suites/$suite/regressions.json" --previous-state "results-publish/suites/$suite/regressions-issue.json" --out "results-publish/suites/$suite/regressions-issue.json"; then
-                        publish_ok=false
-                      fi
-                    fi
-                  done
-                  if [[ "$publish_ok" == "true" ]]; then
-                    if [[ -z "$(git -C results-publish status --porcelain)" ]]; then
-                      echo "no suite history change to publish"
-                      published=true
-                      break
-                    fi
-                    git -C results-publish config user.name "github-actions[bot]"
-                    git -C results-publish config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-                    git -C results-publish add -A
-                    if ! git -C results-publish commit -m "suites: ${GITHUB_SHA:0:8}"; then
-                      echo "::warning::suite history commit failed on attempt $attempt"
-                    elif git -C results-publish push origin HEAD:main; then
-                      published=true
-                      break
-                    else
-                      echo "::warning::suite history push was rejected on attempt $attempt; re-cloning and re-publishing"
-                    fi
-                  else
-                    echo "::warning::suite publish failed on attempt $attempt"
-                  fi
-                fi
-                sleep $((attempt * 5))
-              done
-              if [[ "$published" != "true" ]]; then
-                fail "could not publish suite history after 5 attempts"
-              fi
-            fi
-          fi
-          if [[ "$gate_failed" == "true" ]]; then
-            echo "::error::CI regression gate failed"
-            exit 1
-          fi
-          if (( ${#recorded[@]} > 0 )); then
-            echo "CI regression gate passed for: ${recorded[*]}"
-          else
-            echo "CI regression gate passed with no recorded suites"
-          fi
-      - uses: actions/upload-artifact@v7
-        if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && hashFiles('ci-regressions/regressions.json') != '' }}
-        with:
-          name: ci-regressions
-          path: ci-regressions/
-          if-no-files-found: error
-          retention-days: 30

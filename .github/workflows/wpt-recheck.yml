@@ -2,7 +2,7 @@ name: WPT issues
 
 on:
   workflow_run:
-    workflows: [WPT, CI]
+    workflows: [WPT]
     types: [completed]
     branches: [main]
 
@@ -40,38 +40,20 @@ jobs:
           path: diff
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
-      - uses: actions/download-artifact@v8
-        id: ci-diff
-        continue-on-error: true
-        with:
-          name: ci-regressions
-          path: ci-diff
-          run-id: ${{ github.event.workflow_run.id }}
-          github-token: ${{ github.token }}
       - name: Results history
-        if: ${{ steps.diff.outcome == 'success' || steps.ci-diff.outcome == 'success' }}
+        if: ${{ steps.diff.outcome == 'success' }}
         run: |
           set -euo pipefail
           git clone --depth 1 "$RESULTS_URL" results-history
       - name: File the issues
-        if: ${{ steps.diff.outcome == 'success' || steps.ci-diff.outcome == 'success' }}
+        if: ${{ steps.diff.outcome == 'success' }}
         env:
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.event.workflow_run.id }}
-          DIFF_OUTCOME: ${{ steps.diff.outcome }}
         run: |
           set -euo pipefail
           diff_file=diff/regressions.json
           state_file=diff/regressions-issue.json
-          if [[ "$DIFF_OUTCOME" != "success" ]]; then
-            if [[ -f results-history/regressions.json ]]; then
-              diff_file=results-history/regressions.json
-              state_file=results-history/regressions-issue.json
-            else
-              diff_file=ci-diff/regressions.json
-              state_file=ci-diff/regressions-issue.json
-            fi
-          fi
           regression_label="wpt-regression"
           regression_number="$(gh issue list --repo "$REPO" --label "$regression_label" --state open --limit 1 --json number --jq '.[0].number // empty')"
           flaky_label="wpt-flaky"
