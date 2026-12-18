@@ -58,7 +58,37 @@ impl Document {
         if self.world.borrow().has_outbox_work() {
             return true;
         }
+        if self.load_ready() {
+            return true;
+        }
         self.timers.has_due(self.world.borrow().runtime.now())
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#the-end
+    pub(crate) fn load_ready(&self) -> bool {
+        if self.load_fired
+            || self.loading_stopped
+            || self.parser_end_waiting
+            || self.load_delay.is_pending()
+        {
+            return false;
+        }
+        let now = self.world.borrow().runtime.now();
+        let world = self.world.borrow();
+        if !self.dom_content_loaded_fired
+            && world
+                .with_main_document(|parsed| !parsed.xml_document)
+                .unwrap_or(false)
+        {
+            return false;
+        }
+        if world.main_ready_state() == crate::ReadyState::Loading {
+            return false;
+        }
+        drop(world);
+        !self.timers.has_due(now)
+            && !self.tasks.has_source(TaskSource::Timer)
+            && !self.awaits_proxy_replay()
     }
 
     pub(crate) fn has_pending_dials(&self) -> bool {

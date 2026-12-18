@@ -1601,8 +1601,11 @@ impl Tab {
                 space: MainSpace::Set(net::AddressSpace::Local),
             });
             self.document_loaded = true;
-            self.record_event(TabEvent::DomContentLoaded).await;
-            self.record_event(TabEvent::Load).await;
+            // https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-finish-loading — the initial about:blank document of a top-level traversable has no container, so nothing fires DOMContentLoaded or load.
+            if !self.history.main_document_is_initial_about_blank() {
+                self.record_event(TabEvent::DomContentLoaded).await;
+                self.record_event(TabEvent::Load).await;
+            }
             self.history.set_current_title(String::new());
             let _ = self.tabs.set_title(self.id, String::new());
             return Ok(());

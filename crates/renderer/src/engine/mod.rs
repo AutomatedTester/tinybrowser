@@ -1732,6 +1732,7 @@ impl Engine {
         let now = self.runtime.now();
         let epoch = self.runtime.animation_epoch;
         self.frames.values().any(Document::has_ready_work)
+            || self.frames.values().any(Document::flushable_proxy_replay)
             || self.runtime.worker_dir.has_pending_inline()
             || self
                 .inline_workers
