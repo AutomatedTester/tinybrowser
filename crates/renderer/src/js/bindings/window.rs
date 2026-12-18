@@ -285,6 +285,10 @@ fn navigate_to_fragment(
     url: &url::Url,
     force_replace: bool,
 ) {
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+    if owner.borrow().is_unloading() {
+        return;
+    }
     let (old_url, handling) = owner.borrow_mut().apply_fragment_url(url, force_replace);
     sync_fragment_state(ctx, caller, owner);
     owner.borrow_mut().outbox.borrow_mut().push_back(
@@ -591,6 +595,15 @@ pub(crate) fn font_face_settled(ctx: &Ctx<'_>, id: u64, loaded: bool) -> Result<
     {
         hook.call((id as f64, loaded))
     }
+}
+
+// https://drafts.csswg.org/css-font-loading/#fontfaceset-pending-on-the-environment
+pub(crate) fn font_face_recheck(ctx: &Ctx<'_>) -> Result<()> {
+    let hook: Option<Function> = crate::js::bridge::object(ctx)?.get("__tbFontFaceRecheck")?;
+    let Some(hook) = hook else {
+        return Ok(());
+    };
+    hook.call(())
 }
 
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#set-the-selection-range

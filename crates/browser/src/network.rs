@@ -336,6 +336,7 @@ fn extension_outcome(
         cookies_stored: false,
         referrer: None,
         address_space: net::AddressSpace::Local,
+        upgraded_redirect: None,
     }
 }
 
@@ -1075,8 +1076,12 @@ impl TabNetworkHandle {
         source: Option<&NavigationInitiator>,
         deadline: Instant,
     ) -> Result<Request, DialFailure> {
-        let navigation =
-            net::Navigation::document(source.is_none_or(|source| source.user_activated));
+        // https://html.spec.whatwg.org/multipage/links.html#downloading-hyperlinks
+        let navigation = if source.is_some_and(|source| source.download) {
+            net::Navigation::download()
+        } else {
+            net::Navigation::document(source.is_none_or(|source| source.user_activated))
+        };
         let mut request = dial::navigation_request(
             &prepared.url,
             source.map(|source| &source.origin),
@@ -1593,10 +1598,10 @@ impl TabNetworkHandle {
             .intercept_before_dial(request_meta.as_mut(), &current, dial_initiator)
             .await?
         {
-            DialIntercept::Synthetic(outcome) => return Ok(outcome),
+            DialIntercept::Synthetic(outcome) => return Ok(*outcome),
             DialIntercept::Continue(modified) => modified,
         };
-        let effective = modified_request.unwrap_or(*current);
+        let effective = modified_request.map_or(*current, |next| *next);
         if let Some(meta) = request_meta.as_mut() {
             meta.body_size = effective
                 .has_body()
@@ -1780,7 +1785,7 @@ impl TabNetworkHandle {
                     filter_request_cookies(&mut meta.cookies, cookie);
                 }
                 next.cookie_header = cookie_header;
-                DialIntercept::Continue(Some(next))
+                DialIntercept::Continue(Some(Box::new(next)))
             }
             BeforeRequestAction::ProvideResponse {
                 status,
@@ -1789,7 +1794,7 @@ impl TabNetworkHandle {
                 body,
             } => {
                 let probe = self.outbound_probe(request, initiator);
-                DialIntercept::Synthetic(self.synthetic_dial_outcome(
+                DialIntercept::Synthetic(Box::new(self.synthetic_dial_outcome(
                     probe.as_ref(),
                     meta,
                     SyntheticResponse {
@@ -1800,7 +1805,7 @@ impl TabNetworkHandle {
                         body,
                         emit_started: true,
                     },
-                ))
+                )))
             }
             BeforeRequestAction::Fail => {
                 self.broker
@@ -2026,6 +2031,7 @@ impl TabNetworkHandle {
             cookies_stored,
             referrer: None,
             address_space: net::AddressSpace::Public,
+            upgraded_redirect: None,
         }
     }
 
@@ -2767,8 +2773,8 @@ struct InterceptedDial<'a> {
 }
 
 enum DialIntercept {
-    Continue(Option<DialRequest>),
-    Synthetic(DialOutcome),
+    Continue(Option<Box<DialRequest>>),
+    Synthetic(Box<DialOutcome>),
 }
 
 struct SyntheticResponse {
@@ -2897,6 +2903,7 @@ mod tests {
                 cookies_stored: false,
                 referrer: None,
                 address_space: net::AddressSpace::Public,
+                upgraded_redirect: None,
             }
         }
 

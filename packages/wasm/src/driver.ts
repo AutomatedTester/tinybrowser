@@ -1789,6 +1789,7 @@ export class BrowserTab {
           (navigatedSeen && inFlight === 0 && tabHasContent(tab)))
       ) {
         contentCommitted = true;
+        idleSteps = 0;
         if (contentAt === null) contentAt = steppedAt;
       }
 

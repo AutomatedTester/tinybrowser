@@ -27,9 +27,25 @@ mod reactions;
 
 pub(crate) use bindings::ResourceTiming;
 pub(crate) use bindings::install_parsed_handlers;
-pub(crate) use bindings::prepare_classic_script;
 pub(crate) use bindings::selector_matching_elements;
 pub(crate) use bindings::{bounding_rect, element_at_point, element_client_rects};
+
+// https://w3c.github.io/IntersectionObserver/#compute-the-intersection
+#[derive(Clone, Copy)]
+pub(crate) enum ImplicitRootClip {
+    TopLevel,
+    ClippedOut {
+        cross_origin: bool,
+    },
+    CrossOrigin {
+        rect: [f64; 4],
+    },
+    SameOrigin {
+        top_viewport: [f64; 4],
+        ancestor_clip: [f64; 4],
+    },
+}
+pub(crate) use bindings::{prepare_classic_script, prepare_parked_classic_script};
 pub(crate) use bridge::js_number;
 pub use runtime::Stop;
 pub(crate) use runtime::{FrameRuntime, SharedRuntime};
@@ -780,6 +796,21 @@ impl JsRealm {
                 return Err(host.install_failure(error));
             }
         } else if let Err(error) = host.install() {
+            return Err(host.install_failure(error));
+        }
+        if host.world.borrow().runtime.services.expose_gc()
+            && let Err(error) = host.context.with(|ctx| -> Result<(), JsError> {
+                let func = Function::new(ctx.clone(), |ctx: Ctx<'_>| {
+                    ctx.run_gc();
+                })?;
+                let global = ctx.globals();
+                let prop = rquickjs::object::Property::from(func)
+                    .writable()
+                    .configurable();
+                global.prop("gc", prop)?;
+                Ok(())
+            })
+        {
             return Err(host.install_failure(error));
         }
         host.world.borrow_mut().realm_context = Some(host.context.clone());
@@ -1573,6 +1604,16 @@ impl JsRealm {
         })
     }
 
+    // https://drafts.csswg.org/css-font-loading/#fontfaceset-pending-on-the-environment
+    pub(crate) fn font_face_recheck(&self) -> Result<(), JsError> {
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                bindings::font_face_recheck(&ctx)?;
+                Ok(())
+            })
+        })
+    }
+
     // https://w3c.github.io/resource-timing/#dfn-add-a-performanceresourcetiming-entry
     pub(crate) fn queue_resource_timing(
         &self,
@@ -1724,12 +1765,43 @@ impl JsRealm {
     }
 
     // https://w3c.github.io/IntersectionObserver/#run-the-update-intersection-observations-steps
-    pub(crate) fn update_intersection_observations(&self, timestamp: f64) -> Result<(), JsError> {
+    pub(crate) fn update_intersection_observations(
+        &self,
+        timestamp: f64,
+        implicit_clip: ImplicitRootClip,
+    ) -> Result<(), JsError> {
         self.with_budget(None, MicrotaskCheckpoint::Perform, || {
             self.context.with(|ctx| {
                 let host = bridge::object(&ctx)?;
                 let func = host.get::<_, Function>("__tbUpdateIntersectionObservations")?;
-                func.call::<_, ()>((timestamp,))?;
+                let to_array = |rect: [f64; 4]| -> Result<Value<'_>, rquickjs::Error> {
+                    let array = rquickjs::Array::new(ctx.clone())?;
+                    for (index, coord) in rect.into_iter().enumerate() {
+                        array.set(index, coord)?;
+                    }
+                    Ok(array.into_value())
+                };
+                let (clip, ancestor_clip, cross_origin): (Value<'_>, Value<'_>, bool) =
+                    match implicit_clip {
+                        ImplicitRootClip::TopLevel => (
+                            Value::new_null(ctx.clone()),
+                            Value::new_null(ctx.clone()),
+                            false,
+                        ),
+                        ImplicitRootClip::ClippedOut { cross_origin } => (
+                            Value::new_bool(ctx.clone(), false),
+                            Value::new_null(ctx.clone()),
+                            cross_origin,
+                        ),
+                        ImplicitRootClip::CrossOrigin { rect } => {
+                            (to_array(rect)?, Value::new_null(ctx.clone()), true)
+                        }
+                        ImplicitRootClip::SameOrigin {
+                            top_viewport,
+                            ancestor_clip,
+                        } => (to_array(top_viewport)?, to_array(ancestor_clip)?, false),
+                    };
+                func.call::<_, ()>((timestamp, clip, ancestor_clip, cross_origin))?;
                 Ok(())
             })
         })
@@ -3465,8 +3537,12 @@ fn install_window_host_functions(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> R
     bridge::object(ctx)?.set(
         "__tbWindowOpener",
         Func::from(move || {
-            opener
-                .borrow()
+            let world = opener.borrow();
+            // https://html.spec.whatwg.org/multipage/window-object.html#dom-opener
+            if world.frame() != FrameId::MAIN {
+                return None;
+            }
+            world
                 .runtime
                 .services
                 .window_opener()
@@ -4141,6 +4217,23 @@ fn install_header_policy_host_functions(ctx: &Ctx<'_>) -> Result<(), JsError> {
 }
 
 fn install_stream_host_functions(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<(), JsError> {
+    let beacon_world = world.clone();
+    bridge::object(ctx)?.set(
+        "__tbBeaconBlockedByMixedContent",
+        Func::from(move |url: String| -> bool {
+            let world = beacon_world.borrow();
+            let doc = world.doc();
+            let https_initiator = matches!(
+                &doc.origin,
+                url::Origin::Tuple(scheme, _, _) if scheme == "https"
+            );
+            if !https_initiator || doc.policy.csp.upgrades_insecure_requests() {
+                return false;
+            }
+            url::Url::parse(&url)
+                .is_ok_and(|parsed| !secure_context::is_potentially_trustworthy(&parsed))
+        }),
+    )?;
     let read_world = world.clone();
     bridge::object(ctx)?.set(
         "__tbFetchRead",

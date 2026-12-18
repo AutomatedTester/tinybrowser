@@ -802,4 +802,53 @@ mod tests {
             "the same cookie stays out of a cross-site subframe"
         );
     }
+
+    // https://www.w3.org/TR/mixed-content/#should-block-fetch
+    #[test]
+    fn a_secure_initiator_blocks_insecure_fetch_and_upgrades_insecure_image() {
+        let secure = Url::parse("https://example.test/page").unwrap();
+        let secure_origin = secure.origin();
+        let insecure = Url::parse("http://example.test/data").unwrap();
+        let initiator = Initiator {
+            origin: &secure_origin,
+            space: net::AddressSpace::Public,
+            redirect: None,
+        };
+
+        let fetch = DialRequest::new(
+            RequestPolicy::Fetch(net::CorsRequest {
+                mode: CorsMode::Cors,
+                credentials: net::cors::CredentialsMode::Include,
+                redirect: net::cors::RedirectMode::Follow,
+            }),
+            &insecure,
+            &secure_origin,
+        );
+        assert!(
+            crate::outbound_request(&fetch, initiator, Instant::now(), &HashMap::new()).is_err(),
+            "an https initiator must not fetch http"
+        );
+
+        let image = DialRequest::new(
+            RequestPolicy::Image { crossorigin: None },
+            &insecure,
+            &secure_origin,
+        );
+        let outbound = crate::outbound_request(&image, initiator, Instant::now(), &HashMap::new())
+            .expect("an upgradeable image request");
+        assert_eq!(outbound.url.scheme(), "https", "the image URL is upgraded");
+
+        let insecure_initiator_page = Url::parse("http://example.test/page").unwrap();
+        let insecure_origin = insecure_initiator_page.origin();
+        let http_initiator = Initiator {
+            origin: &insecure_origin,
+            space: net::AddressSpace::Public,
+            redirect: None,
+        };
+        assert!(
+            crate::outbound_request(&fetch, http_initiator, Instant::now(), &HashMap::new())
+                .is_ok(),
+            "an http initiator may fetch http"
+        );
+    }
 }

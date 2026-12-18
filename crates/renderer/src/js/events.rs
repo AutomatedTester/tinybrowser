@@ -462,7 +462,10 @@ pub(crate) fn install_event_target_bridge(ctx: &Ctx<'_>) -> Result<()> {
     crate::js::host_fn::register_host_fns!(
         bridge,
         ctx,
-        [("__tbDispatchTargetTrusted", 2, wrap_dispatch_trusted_bridge)]
+        [
+            ("__tbDispatchTargetTrusted", 2, wrap_dispatch_trusted_bridge),
+            ("__tbMarkManagedHandler", 2, wrap_mark_managed_handler),
+        ]
     );
     // https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke
     crate::js::host_fn::register_host_fns!(
@@ -520,6 +523,17 @@ fn is_activation_triggering_event(event: &Class<'_, JsEvent>) -> bool {
             .is_some_and(|key| !matches!(key, "Escape" | "Shift" | "Control" | "Alt" | "Meta")),
         _ => false,
     }
+}
+
+fn mark_managed_handler<'js>(ctx: Ctx<'js>, target: Object<'js>, typ: String) -> Result<()> {
+    let Ok(class) = Class::<JsEventTarget>::from_js(&ctx, target.into_value()) else {
+        return Ok(());
+    };
+    let id = class.borrow().id;
+    bindings::world(&ctx)?
+        .borrow_mut()
+        .mark_managed_handler(id, typ);
+    Ok(())
 }
 
 fn dispatch_trusted_bridge<'js>(
@@ -2252,7 +2266,14 @@ fn run_plain_property_handlers<'js>(
             continue;
         }
         match handler_storage(item.reference.key, &item.reference.world) {
-            HandlerStorage::PlainProperty => {}
+            HandlerStorage::PlainProperty => {
+                // https://html.spec.whatwg.org/multipage/webappapis.html#activate-an-event-handler — targets whose event handler IDL attributes register a managed listener already ran in registration order.
+                if let EventTargetKey::Standalone(id) = item.reference.key
+                    && item.reference.world.borrow().is_managed_handler(id, typ)
+                {
+                    continue;
+                }
+            }
             HandlerStorage::Window | HandlerStorage::Node(_) => continue,
         }
         {
@@ -2747,6 +2768,7 @@ fn same_callback(
     }
 }
 crate::js::host_fn::host_fn!(wrap_dispatch_trusted_bridge = dispatch_trusted_bridge(ctx, target: Object<'js>, event: Class<'js, JsEvent>) -> try bool);
+crate::js::host_fn::host_fn!(wrap_mark_managed_handler = mark_managed_handler(ctx, target: Object<'js>, typ: String) -> try ());
 crate::js::host_fn::host_fn!(wrap_current_event = current_event(ctx) -> try Value<'js>);
 crate::js::host_fn::host_fn!(wrap_event_dispatching_bridge = event_dispatching_bridge(ctx, event: Class<'js, JsEvent>) -> bool);
 crate::js::host_fn::host_fn!(wrap_is_event_bridge = is_event_bridge(ctx, value: Value<'js>) -> bool);

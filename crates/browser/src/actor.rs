@@ -2,7 +2,7 @@ use std::convert::Infallible;
 use std::fmt;
 use std::future::pending;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::SHUTDOWN_TIMEOUT;
@@ -621,7 +621,16 @@ pub struct TabHandle {
     user_context: UserContextId,
     client: TabClient,
     closed: Arc<AtomicBool>,
+    pending_navigations: Arc<AtomicUsize>,
     tabs: crate::browser::TabRegistry,
+}
+
+pub(crate) struct PendingNavigationGuard(Arc<AtomicUsize>);
+
+impl Drop for PendingNavigationGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Target/#type-TargetInfo
@@ -711,6 +720,7 @@ impl TabHandle {
                 referrer_policy: net::ReferrerPolicy::UnsafeUrl,
                 secure_context: true,
                 user_activated: true,
+                download: false,
             });
         self.ask(|reply| Command::Goto {
             request: GotoRequest {
@@ -741,6 +751,17 @@ impl TabHandle {
             reply,
         })
         .await
+    }
+
+    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps — track in-flight popup navigations started asynchronously so paused-clock hosts do not fast-forward past them.
+    pub(crate) fn begin_pending_navigation(&self) -> PendingNavigationGuard {
+        self.pending_navigations.fetch_add(1, Ordering::AcqRel);
+        PendingNavigationGuard(Arc::clone(&self.pending_navigations))
+    }
+
+    #[must_use]
+    pub fn has_pending_navigation(&self) -> bool {
+        self.pending_navigations.load(Ordering::Acquire) > 0
     }
 
     // https://www.rfc-editor.org/rfc/rfc9110#section-15.4 — the redirect continues a navigation whose unload check already ran.
@@ -1223,6 +1244,7 @@ impl TabTask {
             user_context: tab.user_context.clone(),
             client,
             closed: Arc::clone(&closed),
+            pending_navigations: Arc::new(AtomicUsize::new(0)),
             tabs: runtime.tabs.clone(),
         };
         let tab = Tab::new(
@@ -1258,6 +1280,7 @@ impl TabTask {
                 user_context: UserContextId::default_context(),
                 client,
                 closed: Arc::new(AtomicBool::new(false)),
+                pending_navigations: Arc::new(AtomicUsize::new(0)),
                 tabs: crate::browser::TabRegistry::new(),
             },
             deliveries,
@@ -1309,6 +1332,8 @@ pub(crate) struct NavigationInitiator {
     pub(crate) secure_context: bool,
     // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-user-header
     pub(crate) user_activated: bool,
+    // https://html.spec.whatwg.org/multipage/links.html#downloading-hyperlinks
+    pub(crate) download: bool,
 }
 
 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
@@ -3204,6 +3229,7 @@ impl Tab {
             referrer,
             referrer_policy: net::ReferrerPolicy::default(),
             user_activated: true,
+            download: true,
         };
         let attribute = filename.map(str::to_owned);
         let network = self.network.clone();
@@ -4784,12 +4810,30 @@ async fn serve_document_generation(tab: &mut Tab, frame: FrameId, reply: ReplySe
 }
 
 async fn serve_schedule_state(tab: &mut Tab, reply: ReplySender<renderer::ScheduleState>) {
-    answer(
-        reply,
-        tab.renderer_request(RendererCommand::ScheduleState)
-            .await
-            .and_then(reply_schedule_state),
-    );
+    // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm — a worker starting in another renderer is work this tab's paused-clock host must not skip past, so it reports as worker activity.
+    let pending = tab.partition.service_workers.has_pending_work();
+    if tab.renderer.is_none() {
+        answer(
+            reply,
+            Ok(renderer::ScheduleState {
+                next_task_nanos: None,
+                next_frame_nanos: None,
+                pending_dials: false,
+                pending_images: false,
+                active_workers: pending,
+            }),
+        );
+        return;
+    }
+    let schedule = tab
+        .renderer_request(RendererCommand::ScheduleState)
+        .await
+        .and_then(reply_schedule_state)
+        .map(|mut schedule| {
+            schedule.active_workers |= pending;
+            schedule
+        });
+    answer(reply, schedule);
 }
 
 async fn serve_dom(
@@ -5171,6 +5215,7 @@ mod tests {
             referrer_policy,
             secure_context: true,
             user_activated: true,
+            download: false,
         };
         let same_site = Url::parse("https://a.test/next").expect("same-origin URL");
         let cross_site = Url::parse("https://b.test/next").expect("cross-origin URL");

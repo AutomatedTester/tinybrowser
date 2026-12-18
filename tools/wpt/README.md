@@ -212,8 +212,10 @@ The host serves files the way wptserve does. The content-type table comes from
 `.window.html` documents from their sources. `document.cookie` goes through the
 browser's own jar (`crates/cookies`). A document mounted from disk stores the
 `Set-Cookie` fields of its `.headers` file the way a fetched navigation does.
-The query-param `pipe` pipeline implements `header(Name, Value)` and
-`sub`. `trickle` timing is ignored. A `.py` path is forwarded to a real wptserve
+The query-param `pipe` pipeline implements `header(Name, Value)`, `sub`, and
+`trickle(...)`: the response body streams in the authored delays and byte
+segments, with each file's cumulative delay capped at the default file timeout
+(`tools/wpt/timeouts.py`) so a trickle cannot outrun the harness budget. A `.py` path is forwarded to a real wptserve
 process (`tools/wpt/sidecar.py`). `domains[...]` accepts the configured Unicode
 subdomain spellings and expands them to their IDNA form, as `wptserve` does.
 Popups and WebDriver are out of scope: `window.open` returns null and

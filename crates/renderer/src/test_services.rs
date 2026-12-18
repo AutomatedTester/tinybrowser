@@ -134,6 +134,7 @@ impl HeldScripts {
                 cookies_stored: false,
                 referrer: None,
                 address_space: net::AddressSpace::Public,
+                upgraded_redirect: None,
             }));
         }
     }
@@ -533,8 +534,13 @@ impl BrowsingContextHost for NullServices {
         None
     }
 
-    fn navigate_top_level(&self, url: &Url, source: &crate::protocol::NavigationSource) -> bool {
-        crate::protocol::NoBrowsingContextHost.navigate_top_level(url, source)
+    fn navigate_top_level(
+        &self,
+        url: &Url,
+        source: &crate::protocol::NavigationSource,
+        payload: &crate::protocol::NavigationPayload,
+    ) -> bool {
+        crate::protocol::NoBrowsingContextHost.navigate_top_level(url, source, payload)
     }
 
     fn set_window_name(&self, _change: crate::protocol::NameChange) {}
@@ -638,13 +644,22 @@ impl ServiceWorkerHost for NullServices {
         _scope: &str,
         _data: &str,
         _client_url: &str,
+        _ports: &[String],
+        _worker_id: Option<u64>,
     ) -> bool {
         false
     }
 
     fn skip_service_worker_waiting(&self, _worker: u64) {}
 
-    fn post_client_message(&self, _worker: u64, _client: &ClientId, _data: &str) {}
+    fn post_client_message(
+        &self,
+        _worker: u64,
+        _client: &ClientId,
+        _data: &str,
+        _ports: &[String],
+    ) {
+    }
 
     fn service_worker_script_loaded(&self, worker: u64, loaded: bool) {
         self.service_worker_events

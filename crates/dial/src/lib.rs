@@ -23,7 +23,15 @@ pub fn watch_redirects(
 ) {
     let csp = request.csp.clone();
     let redirect = redirect.cloned();
-    if csp.is_none() && redirect.is_none() {
+    // https://www.w3.org/TR/mixed-content/#should-block-response — dials carry Destination::Document only for top-level navigations, which the algorithm exempts.
+    let mixed_prohibits = request_restricts_mixed_content(request, initiator);
+    // https://www.w3.org/TR/upgrade-insecure-requests/#upgrade-request — an upgradeable image or a UIR-upgraded request rewrites its insecure redirect hops instead of blocking them.
+    let upgrade_redirects = (request.policy.kind() == DialKind::Image
+        && !request.image_initiator.is_imageset())
+        || csp
+            .as_ref()
+            .is_some_and(|gate| gate.upgrades_insecure_requests());
+    if csp.is_none() && redirect.is_none() && !mixed_prohibits {
         return;
     }
     let document_url = document_url(initiator).unwrap_or_else(net::about_blank);
@@ -32,6 +40,13 @@ pub fn watch_redirects(
             && !csp.allows(&document_url, next, redirects)
         {
             return net::RedirectDecision::Block { url: next.clone() };
+        }
+        if mixed_prohibits && !secure_context::is_potentially_trustworthy(next) {
+            return if upgrade_redirects {
+                net::RedirectDecision::Upgrade { url: next.clone() }
+            } else {
+                net::RedirectDecision::Block { url: next.clone() }
+            };
         }
         match redirect.as_ref() {
             Some(gate) => Arc::as_ref(gate)(next, redirects, hop_status),
@@ -71,6 +86,7 @@ pub struct DialHead {
     address_space: net::AddressSpace,
     // https://fetch.spec.whatwg.org/#concept-filtered-response-opaque
     null_body: bool,
+    upgraded_redirect: Option<Url>,
 }
 
 impl DialHead {
@@ -91,6 +107,7 @@ impl DialHead {
             cookies_stored: response.cookies_stored(),
             address_space: response.address_space(),
             null_body: false,
+            upgraded_redirect: response.upgraded_redirect().cloned(),
         }
     }
 
@@ -122,6 +139,7 @@ impl DialHead {
             cookies_stored: response.cookies_stored(),
             address_space: response.address_space(),
             null_body: filtered.response_type().is_opaque(),
+            upgraded_redirect: response.upgraded_redirect().cloned(),
         }
     }
 
@@ -191,6 +209,7 @@ impl DialHead {
             cookies_stored: self.cookies_stored,
             referrer: self.referrer,
             address_space: self.address_space,
+            upgraded_redirect: self.upgraded_redirect,
         }
     }
 }
@@ -204,18 +223,61 @@ pub struct Initiator<'a> {
     pub redirect: Option<&'a net::RequestRedirectGate>,
 }
 
+// https://www.w3.org/TR/mixed-content/#upgrade-algorithm — an upgradeable image request rewrites an http URL to https unless its host is an IP address.
+// https://www.w3.org/TR/mixed-content/#should-block-fetch — dials carry Destination::Document only for top-level navigations, which the algorithm exempts; ancestor navigables are not consulted.
+// https://www.w3.org/TR/mixed-content/#categorize-settings-object — only an https initiator restricts mixed content; http://127.0.0.1 and http://localhost are potentially trustworthy for secure contexts, not mixed-content-prohibiting contexts.
+fn initiator_restricts_mixed_content(initiator: &url::Origin) -> bool {
+    matches!(initiator, url::Origin::Tuple(scheme, _, _) if scheme == "https")
+}
+
+fn request_restricts_mixed_content(request: &DialRequest, initiator: &url::Origin) -> bool {
+    if matches!(request.destination, Destination::Document { .. }) {
+        return false;
+    }
+    if matches!(request.destination, Destination::Iframe)
+        && let Some(ancestor) = request.ancestor_restricts_mixed_content
+    {
+        return ancestor;
+    }
+    initiator_restricts_mixed_content(initiator)
+}
+
+fn mixed_content_url(
+    request: &DialRequest,
+    initiator: &url::Origin,
+    mut url: Url,
+) -> Result<Url, DialFailure> {
+    if !request_restricts_mixed_content(request, initiator)
+        || secure_context::is_potentially_trustworthy(&url)
+    {
+        return Ok(url);
+    }
+    let upgradeable_image = request.policy.kind() == DialKind::Image
+        && !request.image_initiator.is_imageset()
+        && url.scheme() == "http"
+        && !matches!(url.host(), Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)));
+    if upgradeable_image {
+        if url.set_scheme("https").is_err() {
+            return Err(DialFailure::Connect);
+        }
+        return Ok(url);
+    }
+    Err(DialFailure::Connect)
+}
+
 pub fn outbound_request<S: BuildHasher>(
     request: &DialRequest,
     initiator: Initiator<'_>,
     deadline: Instant,
     sheets: &HashMap<url::Origin, HashSet<Url, S>, S>,
 ) -> Result<Request, DialFailure> {
-    let url = request.url.clone();
+    let mut url = request.url.clone();
     let kind = request.policy.kind();
     // https://fetch.spec.whatwg.org/#forbidden-method
     if matches!(kind, DialKind::JsFetch | DialKind::Ping) && request.method.is_forbidden() {
         return Err(DialFailure::Connect);
     }
+    url = mixed_content_url(request, initiator.origin, url)?;
     let cors = request.policy.cors();
     // https://fetch.spec.whatwg.org/#concept-headers-guard
     // https://w3c.github.io/webappsec-csp/#report-violation
@@ -279,6 +341,10 @@ pub fn outbound_request<S: BuildHasher>(
     if kind == DialKind::FrameLoad {
         // https://fetch.spec.whatwg.org/#concept-main-fetch
         static_header(&mut outbound, "Accept", NAVIGATION_ACCEPT);
+        // https://w3c.github.io/webappsec-cspee/#set-the-sec-required-csp-header
+        if let Some(required) = &request.required_csp {
+            static_header(&mut outbound, "Sec-Required-CSP", required);
+        }
     }
     if destination.user_activated() {
         // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-user-header
@@ -407,16 +473,28 @@ pub fn navigation_request(
     let mut request = Request::new(net::Method::GET, url.clone());
     request.destination = navigation.destination();
     request.initiator = initiator.cloned();
+    // https://html.spec.whatwg.org/multipage/links.html#downloading-hyperlinks — a download fetch is a no-cors subresource fetch, not a navigation.
+    let download = navigation.is_download();
     request.cors = net::cors::CorsSettings {
-        mode: net::cors::RequestMode::Navigate,
+        mode: if download {
+            net::cors::RequestMode::NoCors
+        } else {
+            net::cors::RequestMode::Navigate
+        },
         credentials: net::cors::CredentialsMode::Include,
         redirect: net::cors::RedirectMode::Follow,
         origin: initiator.cloned().unwrap_or_else(url::Origin::new_opaque),
     };
     request.deadline = Some(deadline);
-    static_header(&mut request, "Upgrade-Insecure-Requests", "1");
-    static_header(&mut request, "Accept", NAVIGATION_ACCEPT);
-    static_header(&mut request, "Sec-Fetch-Mode", "navigate");
+    if !download {
+        static_header(&mut request, "Upgrade-Insecure-Requests", "1");
+        static_header(&mut request, "Accept", NAVIGATION_ACCEPT);
+    }
+    static_header(
+        &mut request,
+        "Sec-Fetch-Mode",
+        if download { "no-cors" } else { "navigate" },
+    );
     static_header(&mut request, "Sec-Fetch-Dest", navigation.sec_fetch_dest());
     if navigation.user_activated() {
         // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-user-header

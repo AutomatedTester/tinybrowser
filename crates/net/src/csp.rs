@@ -597,6 +597,12 @@ impl RedirectGate {
         }
     }
 
+    // https://www.w3.org/TR/upgrade-insecure-requests/#upgrade-request
+    #[must_use]
+    pub fn upgrades_insecure_requests(&self) -> bool {
+        self.list.upgrades_insecure_requests()
+    }
+
     #[must_use]
     pub fn allows(&self, document_url: &Url, url: &Url, redirects: u32) -> bool {
         let origin = self
@@ -1063,6 +1069,7 @@ enum SourceExpr {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum PortPart {
     Star,
     Number(u16),
@@ -1364,6 +1371,737 @@ fn strip_prefix_ignore_ascii_case<'a>(value: &'a str, prefix: &str) -> Option<&'
     }
     let (head, tail) = value.split_at(prefix.len());
     head.eq_ignore_ascii_case(prefix).then_some(tail)
+}
+
+// https://w3c.github.io/webappsec-cspee/#process-response
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequiredCspDecision {
+    Allowed,
+    AllowedWithRequired,
+    Blocked,
+}
+
+const SUBSUMPTION_DIRECTIVES: &[&str] = &[
+    "child-src",
+    "connect-src",
+    "font-src",
+    "frame-src",
+    "img-src",
+    "manifest-src",
+    "media-src",
+    "object-src",
+    "script-src",
+    "script-src-attr",
+    "script-src-elem",
+    "style-src",
+    "style-src-attr",
+    "style-src-elem",
+    "worker-src",
+    "base-uri",
+    "frame-ancestors",
+    "form-action",
+    "fenced-frame-src",
+];
+
+impl List {
+    // https://w3c.github.io/webappsec-csp/#parse-serialized-policy
+    #[must_use]
+    pub fn from_serialized_policy(serialized: &str) -> Self {
+        Self {
+            policies: vec![parse_serialized(
+                serialized,
+                Source::Header,
+                Disposition::Enforce,
+            )],
+        }
+    }
+
+    // https://w3c.github.io/webappsec-cspee/#csp-attribute
+    #[must_use]
+    pub fn valid_required_csp_value(value: &str, inherited: Option<&str>, origin: &Origin) -> bool {
+        if value.is_empty()
+            || value.len() > 4096
+            || !value.is_ascii()
+            || !value
+                .bytes()
+                .all(|byte| byte == b'\t' || (0x20..=0x7e).contains(&byte))
+        {
+            return false;
+        }
+        // https://w3c.github.io/webappsec-csp/#grammardef-serialized-policy
+        for segment in value.split(';') {
+            let mut parts = split_ascii_whitespace(trim_ascii(segment));
+            let Some(name) = parts.next() else {
+                continue;
+            };
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                || parts.any(|token| token.contains(','))
+            {
+                return false;
+            }
+        }
+        let candidate = Self::from_serialized_policy(value);
+        if candidate.policies.iter().any(|policy| {
+            policy
+                .directives
+                .iter()
+                .any(|(name, _)| name == "report-uri" || name == "report-to")
+        }) {
+            return false;
+        }
+        if let Some(inherited) = inherited {
+            let parent = Self::from_serialized_policy(inherited);
+            if !parent.subsumes(&candidate, origin) {
+                return false;
+            }
+        }
+        true
+    }
+
+    // https://w3c.github.io/webappsec-cspee/#subsume-csp-list
+    #[must_use]
+    pub fn subsumes(&self, returned: &Self, origin: &Origin) -> bool {
+        let Some(required) = self.policies.first() else {
+            return true;
+        };
+        if required.disposition == Disposition::Report {
+            return true;
+        }
+        let self_source = embedded_self_source(origin);
+        let returned_policies: Vec<&Policy> = returned
+            .policies
+            .iter()
+            .filter(|policy| policy.disposition == Disposition::Enforce)
+            .collect();
+        for directive in SUBSUMPTION_DIRECTIVES {
+            let Some((effective_name, required_tokens)) =
+                effective_directive_value(required, directive)
+            else {
+                continue;
+            };
+            let required_list = embedded_source_list(required_tokens);
+            let mut returned_lists = Vec::new();
+            for policy in &returned_policies {
+                if let Some((_, tokens)) = effective_directive_value(policy, directive) {
+                    returned_lists.push(embedded_source_list(tokens));
+                }
+            }
+            if !embedded_source_list_subsumes(
+                &required_list,
+                &returned_lists,
+                effective_name,
+                self_source.as_ref(),
+            ) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+// https://w3c.github.io/webappsec-cspee/#process-response
+#[must_use]
+pub fn required_csp_decision(
+    required: &str,
+    returned: &List,
+    origin: &Origin,
+    blanket_allowed: bool,
+) -> RequiredCspDecision {
+    let required_list = List::from_serialized_policy(required);
+    if required_list.subsumes(returned, origin) {
+        RequiredCspDecision::Allowed
+    } else if blanket_allowed {
+        RequiredCspDecision::AllowedWithRequired
+    } else {
+        RequiredCspDecision::Blocked
+    }
+}
+
+// https://w3c.github.io/webappsec-cspee/#effective-directive — Chromium iterates this fixed directive list, so unknown directive names never participate
+fn effective_directive_value<'a>(
+    policy: &'a Policy,
+    directive: &str,
+) -> Option<(&'static str, &'a [String])> {
+    for name in fallback_chain(directive) {
+        if let Some(value) = directive_value(policy, name) {
+            return Some((name, value));
+        }
+    }
+    None
+}
+
+fn fallback_chain(directive: &str) -> &'static [&'static str] {
+    match directive {
+        "script-src-elem" => &["script-src-elem", "script-src", "default-src"],
+        "script-src-attr" => &["script-src-attr", "script-src", "default-src"],
+        "style-src-elem" => &["style-src-elem", "style-src", "default-src"],
+        "style-src-attr" => &["style-src-attr", "style-src", "default-src"],
+        "frame-src" => &["frame-src", "child-src", "default-src"],
+        "worker-src" => &["worker-src", "child-src", "script-src", "default-src"],
+        "fenced-frame-src" => &["fenced-frame-src", "frame-src", "child-src", "default-src"],
+        "base-uri" => &["base-uri"],
+        "frame-ancestors" => &["frame-ancestors"],
+        "form-action" => &["form-action"],
+        "child-src" => &["child-src", "default-src"],
+        "connect-src" => &["connect-src", "default-src"],
+        "font-src" => &["font-src", "default-src"],
+        "img-src" => &["img-src", "default-src"],
+        "manifest-src" => &["manifest-src", "default-src"],
+        "media-src" => &["media-src", "default-src"],
+        "object-src" => &["object-src", "default-src"],
+        "script-src" => &["script-src", "default-src"],
+        "style-src" => &["style-src", "default-src"],
+        _ => &[],
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct EmbeddedSource {
+    scheme: String,
+    host: String,
+    host_wildcard: bool,
+    port: Option<PortPart>,
+    path: String,
+}
+
+#[derive(Clone, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool mirrors a CSPSourceList keyword-source flag"
+)]
+struct EmbeddedSourceList {
+    allow_self: bool,
+    allow_star: bool,
+    sources: Vec<EmbeddedSource>,
+    nonces: Vec<String>,
+    hashes: Vec<(String, String)>,
+    allow_inline: bool,
+    allow_eval: bool,
+    allow_dynamic: bool,
+    allow_unsafe_hashes: bool,
+    allow_hashed_attributes: bool,
+}
+
+// https://w3c.github.io/webappsec-csp/#framework-directive-source-list
+fn embedded_source_list(tokens: &[String]) -> EmbeddedSourceList {
+    let mut list = EmbeddedSourceList::default();
+    for token in tokens {
+        if token.eq_ignore_ascii_case("'none'") {
+            continue;
+        }
+        if token.eq_ignore_ascii_case("'self'") {
+            list.allow_self = true;
+            continue;
+        }
+        if token == "*" {
+            list.allow_star = true;
+            continue;
+        }
+        if token.eq_ignore_ascii_case("'unsafe-inline'") {
+            list.allow_inline = true;
+            continue;
+        }
+        if token.eq_ignore_ascii_case("'unsafe-eval'") {
+            list.allow_eval = true;
+            continue;
+        }
+        if token.eq_ignore_ascii_case("'strict-dynamic'") {
+            list.allow_dynamic = true;
+            continue;
+        }
+        if token.eq_ignore_ascii_case("'unsafe-hashes'") {
+            list.allow_unsafe_hashes = true;
+            continue;
+        }
+        if token.eq_ignore_ascii_case("'unsafe-hashed-attributes'") {
+            list.allow_hashed_attributes = true;
+            continue;
+        }
+        if let Some(nonce) = embedded_nonce(token) {
+            list.nonces.push(nonce);
+            continue;
+        }
+        if let Some(hash) = hash_source(token) {
+            let (algorithm, value) = hash;
+            list.hashes.push((
+                algorithm.to_ascii_lowercase(),
+                value
+                    .replace('-', "+")
+                    .replace('_', "/")
+                    .trim_end_matches('=')
+                    .to_owned(),
+            ));
+            continue;
+        }
+        if let Some(source) = embedded_source(token) {
+            list.sources.push(source);
+        }
+    }
+    list
+}
+
+fn embedded_nonce(token: &str) -> Option<String> {
+    let rest = strip_prefix_ignore_ascii_case(token, "'nonce-")?;
+    let value = rest.strip_suffix('\'')?;
+    is_base64_value(value).then(|| value.to_owned())
+}
+
+fn embedded_source(token: &str) -> Option<EmbeddedSource> {
+    match parse_source(token)? {
+        SourceExpr::Scheme(scheme) => Some(EmbeddedSource {
+            scheme,
+            ..EmbeddedSource::default()
+        }),
+        SourceExpr::Host {
+            scheme,
+            host,
+            port,
+            path,
+        } => {
+            let (host_wildcard, host) = if host == "*" {
+                (true, String::new())
+            } else if let Some(rest) = host.strip_prefix("*.") {
+                (true, rest.to_owned())
+            } else {
+                (false, host)
+            };
+            Some(EmbeddedSource {
+                scheme: scheme.unwrap_or_default(),
+                host,
+                host_wildcard,
+                port,
+                path: path.unwrap_or_default(),
+            })
+        }
+    }
+}
+
+// https://w3c.github.io/webappsec-cspee/#rewrite-self
+fn embedded_self_source(origin: &Origin) -> Option<EmbeddedSource> {
+    match origin {
+        Origin::Tuple(scheme, host, port) => Some(EmbeddedSource {
+            scheme: scheme.clone(),
+            host: match host {
+                Host::Domain(domain) => domain.clone(),
+                Host::Ipv4(address) => address.to_string(),
+                Host::Ipv6(address) => address.to_string(),
+            },
+            host_wildcard: false,
+            port: Some(PortPart::Number(*port)),
+            path: String::new(),
+        }),
+        Origin::Opaque(_) => None,
+    }
+}
+
+fn is_scheme_only(source: &EmbeddedSource) -> bool {
+    !source.host_wildcard && source.host.is_empty()
+}
+
+fn embedded_scheme_only(scheme: &str) -> EmbeddedSource {
+    EmbeddedSource {
+        scheme: scheme.to_owned(),
+        ..EmbeddedSource::default()
+    }
+}
+
+// https://w3c.github.io/webappsec-cspee/#subsume-source-list
+fn expand_embedded(
+    list: &EmbeddedSourceList,
+    self_source: Option<&EmbeddedSource>,
+) -> Vec<EmbeddedSource> {
+    let mut result = Vec::new();
+    for source in &list.sources {
+        let mut source = source.clone();
+        if source.scheme.is_empty()
+            && let Some(self_source) = self_source
+        {
+            source.scheme.clone_from(&self_source.scheme);
+        }
+        result.push(source);
+    }
+    if list.allow_star {
+        for scheme in ["ftp", "ws", "http"] {
+            result.push(embedded_scheme_only(scheme));
+        }
+        if let Some(self_source) = self_source.filter(|source| !source.scheme.is_empty()) {
+            result.push(embedded_scheme_only(&self_source.scheme));
+        }
+    }
+    if list.allow_self
+        && let Some(self_source) = self_source.filter(|source| !source.host.is_empty())
+    {
+        result.push(self_source.clone());
+    }
+    result
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SchemeMatch {
+    NotMatching,
+    MatchingUpgrade,
+    MatchingExact,
+}
+
+// https://w3c.github.io/webappsec-csp/#match-schemes
+fn match_scheme(scheme_a: &str, scheme_b: &str) -> SchemeMatch {
+    if scheme_a.eq_ignore_ascii_case(scheme_b) {
+        SchemeMatch::MatchingExact
+    } else if (scheme_a.eq_ignore_ascii_case("http") && scheme_b.eq_ignore_ascii_case("https"))
+        || (scheme_a.eq_ignore_ascii_case("ws") && scheme_b.eq_ignore_ascii_case("wss"))
+    {
+        SchemeMatch::MatchingUpgrade
+    } else {
+        SchemeMatch::NotMatching
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PortMatch {
+    NotMatching,
+    MatchingWildcard,
+    MatchingUpgrade,
+    MatchingExact,
+}
+
+fn embedded_port(source: &EmbeddedSource) -> Option<u16> {
+    match &source.port {
+        Some(PortPart::Number(number)) => Some(*number),
+        Some(PortPart::Star) | None => None,
+    }
+}
+
+fn embedded_port_wildcard(source: &EmbeddedSource) -> bool {
+    matches!(source.port, Some(PortPart::Star))
+}
+
+// https://w3c.github.io/webappsec-csp/#match-ports
+fn source_allow_port(source: &EmbeddedSource, port: Option<u16>, scheme: &str) -> PortMatch {
+    if embedded_port_wildcard(source) {
+        return PortMatch::MatchingWildcard;
+    }
+    let source_port = embedded_port(source);
+    if source_port == port {
+        return if source_port.is_none() {
+            PortMatch::MatchingWildcard
+        } else {
+            PortMatch::MatchingExact
+        };
+    }
+    if source_port.is_none() && default_port(scheme) == port {
+        return PortMatch::MatchingWildcard;
+    }
+    if port.is_none() && source_port == default_port(scheme) {
+        return PortMatch::MatchingWildcard;
+    }
+    let source_effective = source_port.or_else(|| default_port(&source.scheme));
+    let port_effective = port.or_else(|| default_port(scheme));
+    if source_effective == Some(80) && port_effective == Some(443) {
+        PortMatch::MatchingUpgrade
+    } else {
+        PortMatch::NotMatching
+    }
+}
+
+// https://w3c.github.io/webappsec-csp/#match-hosts
+fn source_allow_host(source: &EmbeddedSource, host: &str) -> bool {
+    if source.host_wildcard {
+        if source.host.is_empty() {
+            return true;
+        }
+        if !host.ends_with(source.host.as_str()) {
+            return false;
+        }
+        let prefix = &host[..host.len() - source.host.len()];
+        prefix.ends_with('.')
+    } else {
+        host == source.host
+    }
+}
+
+// https://w3c.github.io/webappsec-csp/#match-paths
+fn source_allow_path(source: &EmbeddedSource, path: &str) -> bool {
+    if source.path.is_empty() || (source.path == "/" && path.is_empty()) {
+        return true;
+    }
+    if source.path.ends_with('/') {
+        path.starts_with(source.path.as_str())
+    } else {
+        path == source.path
+    }
+}
+
+fn embedded_host_text(source: &EmbeddedSource) -> String {
+    if source.host_wildcard {
+        format!("*.{}", source.host)
+    } else {
+        source.host.clone()
+    }
+}
+
+// https://w3c.github.io/webappsec-cspee/#intersection-source-expression-scheme-and-host
+fn embedded_sources_intersect(
+    source_a: &EmbeddedSource,
+    source_b: &EmbeddedSource,
+) -> Option<EmbeddedSource> {
+    let scheme = if match_scheme(&source_a.scheme, &source_b.scheme) != SchemeMatch::NotMatching {
+        source_b.scheme.clone()
+    } else if match_scheme(&source_b.scheme, &source_a.scheme) != SchemeMatch::NotMatching {
+        source_a.scheme.clone()
+    } else {
+        return None;
+    };
+    if is_scheme_only(source_a) {
+        let mut result = source_b.clone();
+        result.scheme = scheme;
+        return Some(result);
+    }
+    if is_scheme_only(source_b) {
+        let mut result = source_a.clone();
+        result.scheme = scheme;
+        return Some(result);
+    }
+    let mut result = EmbeddedSource {
+        scheme,
+        ..EmbeddedSource::default()
+    };
+    if source_allow_host(source_a, &embedded_host_text(source_b)) {
+        result.host.clone_from(&source_b.host);
+        result.host_wildcard = source_b.host_wildcard;
+    } else if source_allow_host(source_b, &embedded_host_text(source_a)) {
+        result.host.clone_from(&source_a.host);
+        result.host_wildcard = source_a.host_wildcard;
+    } else {
+        return None;
+    }
+    if embedded_port_wildcard(source_b) {
+        result.port.clone_from(&source_a.port);
+    } else if embedded_port_wildcard(source_a)
+        || (source_allow_port(source_a, embedded_port(source_b), &source_b.scheme)
+            != PortMatch::NotMatching
+            && !(embedded_port(source_a).is_some() && embedded_port(source_b).is_none()))
+    {
+        result.port.clone_from(&source_b.port);
+    } else if source_allow_port(source_b, embedded_port(source_a), &source_a.scheme)
+        != PortMatch::NotMatching
+    {
+        result.port.clone_from(&source_a.port);
+    } else {
+        return None;
+    }
+    if source_allow_path(source_a, &source_b.path) {
+        result.path.clone_from(&source_b.path);
+    } else if source_allow_path(source_b, &source_a.path) {
+        result.path.clone_from(&source_a.path);
+    } else {
+        return None;
+    }
+    Some(result)
+}
+
+// https://w3c.github.io/webappsec-cspee/#subsume-source-expressions
+fn embedded_source_subsumes(source_a: &EmbeddedSource, source_b: &EmbeddedSource) -> bool {
+    if match_scheme(&source_a.scheme, &source_b.scheme) == SchemeMatch::NotMatching {
+        return false;
+    }
+    if is_scheme_only(source_a) {
+        return true;
+    }
+    if is_scheme_only(source_b) {
+        return false;
+    }
+    if !source_allow_host(source_a, &embedded_host_text(source_b)) {
+        return false;
+    }
+    if embedded_port_wildcard(source_b) && !embedded_port_wildcard(source_a) {
+        return false;
+    }
+    if source_allow_port(source_a, embedded_port(source_b), &source_b.scheme)
+        == PortMatch::NotMatching
+    {
+        return false;
+    }
+    source_allow_path(source_a, &source_b.path)
+}
+
+fn push_unique_scheme(schemes: &mut Vec<String>, scheme: &str) {
+    if !schemes.iter().any(|existing| existing == scheme) {
+        schemes.push(scheme.to_owned());
+    }
+}
+
+fn add_scheme_and_secure_variant(schemes: &mut Vec<String>, scheme: &str) {
+    push_unique_scheme(schemes, scheme);
+    if scheme == "http" {
+        push_unique_scheme(schemes, "https");
+    } else if scheme == "ws" {
+        push_unique_scheme(schemes, "wss");
+    }
+}
+
+// https://w3c.github.io/webappsec-cspee/#intersection-source-list
+fn intersect_schemes_only(
+    sources_a: &[EmbeddedSource],
+    sources_b: &[EmbeddedSource],
+) -> Vec<String> {
+    let mut schemes_a: Vec<String> = Vec::new();
+    for source in sources_a {
+        if is_scheme_only(source) {
+            add_scheme_and_secure_variant(&mut schemes_a, &source.scheme);
+        }
+    }
+    let mut intersection: Vec<String> = Vec::new();
+    for source in sources_b {
+        if !is_scheme_only(source) {
+            continue;
+        }
+        if schemes_a.iter().any(|scheme| scheme == &source.scheme) {
+            add_scheme_and_secure_variant(&mut intersection, &source.scheme);
+        } else if source.scheme == "http" && schemes_a.iter().any(|scheme| scheme == "https") {
+            push_unique_scheme(&mut intersection, "https");
+        } else if source.scheme == "ws" && schemes_a.iter().any(|scheme| scheme == "wss") {
+            push_unique_scheme(&mut intersection, "wss");
+        }
+    }
+    intersection
+}
+
+// https://w3c.github.io/webappsec-cspee/#intersection-source-list
+fn intersect_embedded_sources(
+    list: &EmbeddedSourceList,
+    accumulated: &[EmbeddedSource],
+    self_source: Option<&EmbeddedSource>,
+) -> Vec<EmbeddedSource> {
+    let schemes = intersect_schemes_only(&list.sources, accumulated);
+    let mut result: Vec<EmbeddedSource> = Vec::new();
+    for scheme in &schemes {
+        let covered_by_insecure = (scheme == "https" && schemes.iter().any(|s| s == "http"))
+            || (scheme == "wss" && schemes.iter().any(|s| s == "ws"));
+        if !covered_by_insecure {
+            result.push(embedded_scheme_only(scheme));
+        }
+    }
+    for source_a in expand_embedded(list, self_source) {
+        if schemes.iter().any(|scheme| scheme == &source_a.scheme) {
+            continue;
+        }
+        for source_b in accumulated {
+            if schemes.iter().any(|scheme| scheme == &source_b.scheme) {
+                continue;
+            }
+            if let Some(intersection) = embedded_sources_intersect(&source_a, source_b) {
+                result.push(intersection);
+            }
+        }
+    }
+    result
+}
+
+fn is_script_directive(directive: &str) -> bool {
+    matches!(
+        directive,
+        "script-src" | "script-src-attr" | "script-src-elem" | "default-src"
+    )
+}
+
+fn is_style_directive(directive: &str) -> bool {
+    matches!(
+        directive,
+        "style-src" | "style-src-attr" | "style-src-elem" | "default-src"
+    )
+}
+
+// https://w3c.github.io/webappsec-csp/#allow-all-inline
+fn embedded_allows_all_inline(directive: &str, list: &EmbeddedSourceList) -> bool {
+    list.allow_inline
+        && list.hashes.is_empty()
+        && list.nonces.is_empty()
+        && (!is_script_directive(directive) || !list.allow_dynamic)
+}
+
+fn intersect_strings(current: Vec<String>, other: &[String]) -> Vec<String> {
+    current
+        .into_iter()
+        .filter(|value| other.iter().any(|candidate| candidate == value))
+        .collect()
+}
+
+// https://w3c.github.io/webappsec-cspee/#subsume-source-list
+fn embedded_source_list_subsumes(
+    required: &EmbeddedSourceList,
+    returned: &[EmbeddedSourceList],
+    directive: &str,
+    self_source: Option<&EmbeddedSource>,
+) -> bool {
+    let Some((first, rest)) = returned.split_first() else {
+        return false;
+    };
+    let mut allow_inline_b = first.allow_inline;
+    let mut allow_eval_b = first.allow_eval;
+    let mut allow_dynamic_b = first.allow_dynamic;
+    let mut allow_unsafe_hashes_b = first.allow_unsafe_hashes;
+    let mut allow_hashed_attributes_b = first.allow_hashed_attributes;
+    let mut hash_or_nonce_present_b = !first.nonces.is_empty() || !first.hashes.is_empty();
+    let mut nonces_b = first.nonces.clone();
+    let mut hashes_b = first.hashes.clone();
+    let mut normalized_b = expand_embedded(first, self_source);
+    for policy in rest {
+        allow_inline_b = allow_inline_b && policy.allow_inline;
+        allow_eval_b = allow_eval_b && policy.allow_eval;
+        allow_dynamic_b = allow_dynamic_b && policy.allow_dynamic;
+        allow_unsafe_hashes_b = allow_unsafe_hashes_b && policy.allow_unsafe_hashes;
+        allow_hashed_attributes_b = allow_hashed_attributes_b && policy.allow_hashed_attributes;
+        hash_or_nonce_present_b =
+            hash_or_nonce_present_b && (!policy.nonces.is_empty() || !policy.hashes.is_empty());
+        nonces_b = intersect_strings(nonces_b, &policy.nonces);
+        hashes_b.retain(|hash| policy.hashes.iter().any(|candidate| candidate == hash));
+        normalized_b = intersect_embedded_sources(policy, &normalized_b, self_source);
+    }
+    if !nonces_b.is_empty() && required.nonces.is_empty() {
+        return false;
+    }
+    if !hashes_b.is_empty()
+        && hashes_b
+            .iter()
+            .any(|hash| !required.hashes.iter().any(|candidate| candidate == hash))
+    {
+        return false;
+    }
+    if is_script_directive(directive) || is_style_directive(directive) {
+        if !required.allow_eval && allow_eval_b {
+            return false;
+        }
+        if !required.allow_unsafe_hashes && allow_unsafe_hashes_b {
+            return false;
+        }
+        if !required.allow_hashed_attributes && allow_hashed_attributes_b {
+            return false;
+        }
+        let allow_all_inline_b = allow_inline_b
+            && !hash_or_nonce_present_b
+            && (!is_script_directive(directive) || !allow_dynamic_b);
+        if !embedded_allows_all_inline(directive, required) && allow_all_inline_b {
+            return false;
+        }
+    }
+    if is_script_directive(directive) && (required.allow_dynamic || allow_dynamic_b) {
+        if !required.allow_dynamic {
+            return false;
+        }
+        return allow_dynamic_b || normalized_b.is_empty();
+    }
+    let normalized_a = expand_embedded(required, self_source);
+    if normalized_a.is_empty() || normalized_b.is_empty() {
+        return normalized_b.is_empty();
+    }
+    normalized_b.iter().all(|source_b| {
+        normalized_a
+            .iter()
+            .any(|source_a| embedded_source_subsumes(source_a, source_b))
+    })
 }
 
 #[cfg(test)]
@@ -2175,6 +2913,140 @@ mod tests {
         assert!(!host_part_matches(
             "*.example.test",
             &url("http://127.0.0.1/")
+        ));
+    }
+
+    fn required_subsumes(required: &str, returned: &[&str]) -> bool {
+        let origin = url("http://other.test:8080/").origin();
+        let required = List::from_serialized_policy(required);
+        let header = returned.join(",");
+        let returned = if header.is_empty() {
+            List::empty()
+        } else {
+            List::from_headers(CspHeaders {
+                enforce: Some(&header),
+                report_only: None,
+            })
+        };
+        required.subsumes(&returned, &origin)
+    }
+
+    // https://w3c.github.io/webappsec-cspee/#subsume-csp-list
+    #[test]
+    fn embedded_enforcement_subsumption_none_and_wildcards() {
+        let subsumes = required_subsumes;
+        assert!(subsumes("", &[]));
+        assert!(subsumes("img-src *", &["img-src *"]));
+        assert!(!subsumes("img-src *", &[]));
+        assert!(!subsumes("img-src ", &["img-src http://example.com"]));
+        assert!(subsumes(
+            "img-src ",
+            &["img-src http://a.com", "img-src http://b.com"]
+        ));
+        assert!(subsumes(
+            "img-src 'none'",
+            &["img-src 'none'", "img-src http://b.com"]
+        ));
+        assert!(!subsumes(
+            "default-src 'none'",
+            &["img-src 'none'", "script-src 'unsafe-inline'"]
+        ));
+        assert!(subsumes("img-src *", &["img-src 'none'"]));
+        assert!(!subsumes("img-src *", &["img-src data:"]));
+        assert!(subsumes(
+            "img-src data: blob: *",
+            &["img-src data://a.com ws://b.com ftp://c.com"]
+        ));
+        assert!(subsumes("https: http: ftp: ws: wss:", &["img-src *"]));
+        assert!(subsumes(
+            "img-src http: ftp: ws:",
+            &["img-src *", "img-src https: http: ftp: ws: wss:"]
+        ));
+        assert!(!subsumes("style-src *", &["style-src * 'unsafe-inline'"]));
+        assert!(!subsumes("style-src *", &["style-src * 'unsafe-eval'"]));
+    }
+
+    #[test]
+    fn embedded_enforcement_subsumption_hashes_ports_strict_dynamic() {
+        let subsumes = required_subsumes;
+        assert!(subsumes(
+            "style-src 'sha256-abc123'",
+            &["style-src 'sha256-abc123'"]
+        ));
+        assert!(!subsumes(
+            "style-src http://example.com",
+            &["style-src 'sha256-abc123'"]
+        ));
+        assert!(subsumes(
+            "style-src http://example1.com/foo/ 'self' 'sha256-abc123'",
+            &["style-src http://example1.com/foo/ 'unsafe-inline' 'sha256-abc123'"]
+        ));
+        assert!(!subsumes(
+            "style-src http://example1.com/foo/ 'self' 'sha256-abc123'",
+            &["style-src http://example1.com/foo/ 'unsafe-inline'"]
+        ));
+        assert!(!subsumes(
+            "style-src http://example1.com/foo/ 'self' 'sha256-abc456'",
+            &[
+                "style-src 'unsafe-hashed-attributes' 'sha256-abc123'",
+                "style-src 'sha256-abc123' 'unsafe-inline'"
+            ]
+        ));
+        assert!(!subsumes(
+            "img-src http://c.com:* http://b.com:80",
+            &["img-src http://b.com:36"]
+        ));
+        assert!(subsumes(
+            "img-src http://c.com:* http://b.com:80",
+            &["img-src http://b.com"]
+        ));
+        assert!(subsumes(
+            "img-src http://c.com:* http://b.com:80",
+            &["img-src https://b.com"]
+        ));
+        assert!(subsumes(
+            "img-src http://c.com:* ws://b.com:80",
+            &["img-src wss://b.com"]
+        ));
+        assert!(subsumes(
+            "img-src http://c.com:* http://b.com",
+            &["img-src https://b.com:443"]
+        ));
+        assert!(!subsumes(
+            "img-src http://c.com:* http://b.com",
+            &["img-src https://b.com:36"]
+        ));
+        assert!(subsumes(
+            "img-src http://c.com:* ws://b.com:*",
+            &["img-src wss://b.com:*"]
+        ));
+        assert!(!subsumes(
+            "img-src http://c.com:* ws://b.com",
+            &["img-src ws://b.com:*"]
+        ));
+        assert!(!subsumes(
+            "img-src http://c.com:* ws://b.com:80",
+            &["img-src ws://b.com:*"]
+        ));
+        assert!(subsumes(
+            "style-src http://example1.com/foo/ 'self'",
+            &["style-src 'strict-dynamic' http://example1.com/foo/bar.html"]
+        ));
+        assert!(!subsumes(
+            "script-src http://example1.com/foo/ 'self'",
+            &["script-src 'strict-dynamic' http://example1.com/foo/bar.html 'nonce-abc'"]
+        ));
+        assert!(subsumes(
+            "script-src 'strict-dynamic' 'nonce-abc'",
+            &["script-src http://example.com 'strict-dynamic' 'nonce-abc'"]
+        ));
+        assert!(subsumes(
+            "script-src 'strict-dynamic' 'nonce-abc'",
+            &["script-src 'unsafe-inline' 'strict-dynamic' 'nonce-abc'"]
+        ));
+        assert!(!subsumes(
+            "script-src 'nonce-abc'",
+            &["script-src 'strict-dynamic' 'nonce-abc'"]
         ));
     }
 

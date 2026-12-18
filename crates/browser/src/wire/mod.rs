@@ -542,6 +542,7 @@ pub enum BrowsingContextCall {
     NavigateTopLevel {
         url: Url,
         source: NavigationSource,
+        payload: NavigationPayload,
     },
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-creation-sandboxing-flags
     FrameCreated {
@@ -654,7 +655,8 @@ impl ServiceReply {
                 | ServiceWorkerCall::InstallFinished { .. }
                 | ServiceWorkerCall::ActivateFinished { .. }
                 | ServiceWorkerCall::WorkerStopped { .. }
-                | ServiceWorkerCall::ExtensionEventDispatched { .. },
+                | ServiceWorkerCall::ExtensionEventDispatched { .. }
+                | ServiceWorkerCall::FocusFrame { .. },
             )
             | ServiceCall::BrowsingContext(
                 BrowsingContextCall::WindowClose { .. }
@@ -687,7 +689,10 @@ impl ServiceReply {
             ),
             ServiceCall::ContentScripts { .. } => ServiceReply::ContentScripts(Vec::new()),
             ServiceCall::ServiceWorker(
-                ServiceWorkerCall::GetRegistration { .. } | ServiceWorkerCall::PostMessage { .. },
+                ServiceWorkerCall::Claim { .. }
+                | ServiceWorkerCall::GetRegistration { .. }
+                | ServiceWorkerCall::PortPost { .. }
+                | ServiceWorkerCall::PostMessage { .. },
             ) => ServiceReply::ServiceWorker(ServiceWorkerReply::Unit),
             ServiceCall::ServiceWorker(ServiceWorkerCall::GetRegistrations { .. }) => {
                 ServiceReply::ServiceWorker(ServiceWorkerReply::Registrations(Vec::new()))
@@ -699,6 +704,17 @@ impl ServiceReply {
             ) => ServiceReply::ServiceWorker(ServiceWorkerReply::Error(
                 service_workers::JobError::NotFound,
             )),
+            ServiceCall::ServiceWorker(
+                ServiceWorkerCall::ClientCreated { .. }
+                | ServiceWorkerCall::WorkerClientCreated { .. },
+            ) => ServiceReply::ServiceWorker(ServiceWorkerReply::ClientCreated(None)),
+            ServiceCall::ServiceWorker(ServiceWorkerCall::Clients { .. }) => {
+                ServiceReply::ServiceWorker(ServiceWorkerReply::Clients(Vec::new()))
+            }
+            ServiceCall::ServiceWorker(
+                ServiceWorkerCall::PortRegister { .. }
+                | ServiceWorkerCall::WorkerPortRegister { .. },
+            ) => ServiceReply::ServiceWorker(ServiceWorkerReply::PortRegistered(None)),
         }
     }
 }
@@ -743,6 +759,25 @@ pub enum ServiceWorkerCall {
         scope: String,
         data: String,
         client_url: String,
+        ports: Vec<String>,
+        worker_id: Option<u64>,
+    },
+    // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport
+    PortRegister {
+        frame: FrameId,
+        client_url: String,
+        endpoint: Option<u64>,
+    },
+    // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport
+    WorkerPortRegister {
+        worker: u64,
+        client: service_workers::ClientId,
+        endpoint: Option<u64>,
+    },
+    // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport
+    PortPost {
+        token: String,
+        data: String,
     },
     // https://w3c.github.io/ServiceWorker/#service-worker-global-scope-skipwaiting
     SkipWaiting {
@@ -753,6 +788,7 @@ pub enum ServiceWorkerCall {
         worker: u64,
         client: service_workers::ClientId,
         data: String,
+        ports: Vec<String>,
     },
     // https://w3c.github.io/ServiceWorker/#update-algorithm — step 8
     ScriptLoaded {
@@ -776,6 +812,34 @@ pub enum ServiceWorkerCall {
     ExtensionEventDispatched {
         worker: u64,
     },
+    // https://w3c.github.io/ServiceWorker/#service-worker-client-concept
+    ClientCreated {
+        frame: FrameId,
+        client_url: String,
+        frame_type: String,
+        focused: bool,
+        visibility_state: String,
+    },
+    // https://w3c.github.io/ServiceWorker/#clients-matchall
+    Clients {
+        worker: u64,
+        include_uncontrolled: bool,
+        client_type: Option<String>,
+    },
+    // https://w3c.github.io/ServiceWorker/#service-worker-client-concept
+    WorkerClientCreated {
+        frame: FrameId,
+        client_url: String,
+        client_type: String,
+    },
+    // https://w3c.github.io/ServiceWorker/#clients-claim-algorithm
+    Claim {
+        worker: u64,
+    },
+    // https://html.spec.whatwg.org/multipage/interaction.html#dom-window-focus
+    FocusFrame {
+        frame: FrameId,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -789,6 +853,9 @@ pub enum ServiceWorkerReply {
     Posted,
     Unit,
     Error(service_workers::JobError),
+    ClientCreated(Option<service_workers::RegisteredClient>),
+    Clients(Vec<service_workers::ClientInfo>),
+    PortRegistered(Option<String>),
 }
 
 // https://w3c.github.io/ServiceWorker/#service-worker-registration-lifetime

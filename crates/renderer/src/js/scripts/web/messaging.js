@@ -911,6 +911,29 @@ const __tbPortLookup = id => {
   return port === undefined ? null : port;
 };
 // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport
+// https://html.spec.whatwg.org/multipage/webappapis.html#activate-an-event-handler
+function __tbSetManagedHandler(target, data, type, prop, value, coerce) {
+  const listenerKey = prop + 'Listener';
+  const handler = __tbEventHandler(value);
+  data[prop] = coerce ? handler : value;
+  if (typeof host.__tbMarkManagedHandler === 'function') {
+    host.__tbMarkManagedHandler(target, type);
+  }
+  if (handler !== null) {
+    if (!data[listenerKey]) {
+      const wrapper = function(event) {
+        const current = __tbEventHandler(data[prop]);
+        if (current !== null) return current.call(this, event);
+      };
+      target.addEventListener(type, wrapper);
+      data[listenerKey] = wrapper;
+    }
+  } else if (data[listenerKey]) {
+    target.removeEventListener(type, data[listenerKey]);
+    data[listenerKey] = null;
+  }
+}
+
 const __tbMessagePortConstructor = globalThis.MessagePort = class MessagePort extends EventTarget {
   constructor() { throw new TypeError('Illegal constructor'); }
   postMessage(message, transfer) {
@@ -941,14 +964,20 @@ const __tbMessagePortConstructor = globalThis.MessagePort = class MessagePort ex
   get onmessage() { return __tbBrand(this, __tbPortData).onmessage; }
   set onmessage(value) {
     const data = __tbBrand(this, __tbPortData);
-    data.onmessage = __tbEventHandler(value);
+    __tbSetManagedHandler(this, data, 'message', 'onmessage', value, true);
     // https://html.spec.whatwg.org/multipage/web-messaging.html#message-ports
     if (!data.closed) host.__tbPortStart(data.id);
   }
   get onmessageerror() { return __tbBrand(this, __tbPortData).onmessageerror; }
-  set onmessageerror(value) { __tbBrand(this, __tbPortData).onmessageerror = __tbEventHandler(value); }
+  set onmessageerror(value) {
+    const data = __tbBrand(this, __tbPortData);
+    __tbSetManagedHandler(this, data, 'messageerror', 'onmessageerror', value, true);
+  }
   get onclose() { return __tbBrand(this, __tbPortData).onclose; }
-  set onclose(value) { __tbBrand(this, __tbPortData).onclose = __tbEventHandler(value); }
+  set onclose(value) {
+    const data = __tbBrand(this, __tbPortData);
+    __tbSetManagedHandler(this, data, 'close', 'onclose', value, true);
+  }
 };
 Object.defineProperty(globalThis.MessagePort.prototype, Symbol.toStringTag, { value: 'MessagePort', writable: false, enumerable: false, configurable: true });
 // https://html.spec.whatwg.org/multipage/web-messaging.html#messagechannel
@@ -1329,9 +1358,15 @@ globalThis.BroadcastChannel = class BroadcastChannel extends EventTarget {
     __tbBroadcastChannels.delete(this);
   }
   get onmessage() { return __tbBrand(this, __tbBroadcastData).onmessage; }
-  set onmessage(value) { __tbBrand(this, __tbBroadcastData).onmessage = value; }
+  set onmessage(value) {
+    const data = __tbBrand(this, __tbBroadcastData);
+    __tbSetManagedHandler(this, data, 'message', 'onmessage', value, false);
+  }
   get onmessageerror() { return __tbBrand(this, __tbBroadcastData).onmessageerror; }
-  set onmessageerror(value) { __tbBrand(this, __tbBroadcastData).onmessageerror = value; }
+  set onmessageerror(value) {
+    const data = __tbBrand(this, __tbBroadcastData);
+    __tbSetManagedHandler(this, data, 'messageerror', 'onmessageerror', value, false);
+  }
 };
 Object.defineProperty(globalThis.BroadcastChannel.prototype, Symbol.toStringTag, {
   value: 'BroadcastChannel', writable: false, enumerable: false, configurable: true,
@@ -1381,6 +1416,7 @@ host.__tbDeliverPortMessageError = function(endpoint) {
   if (port === null) return;
   host.__tbDispatchTargetTrusted(port, new __tbMessageEventConstructor('messageerror'));
 };
+host.__tbEncodeMessage = (value) => __tbEncode(value, [], null);
 host.__tbDeliverPortClose = function(endpoint) {
   const port = __tbPortLookup(endpoint);
   if (port === null) return;
@@ -1767,7 +1803,13 @@ Object.defineProperty(globalThis, 'name', {
   };
 
   // https://html.spec.whatwg.org/multipage/window-object.html#dom-window-close
-  globalThis.close = function close() { host.__tbCloseWindow(); };
+  // https://webidl.spec.whatwg.org/#es-operations
+  globalThis.close = function close() {
+    if (this !== undefined && this !== null && this !== globalThis) {
+      throw new TypeError("Failed to execute 'close' on 'Window': Illegal invocation");
+    }
+    host.__tbCloseWindow();
+  };
 
   // https://html.spec.whatwg.org/multipage/window-object.html#dom-opener
   Object.defineProperty(globalThis, 'opener', {

@@ -482,7 +482,7 @@ describe("driver navigation", () => {
 
     const result = await tab.navigate("https://example.com/", {
       waitUntil: "networkidle",
-      maxIdleSteps: 3,
+      maxIdleSteps: 5,
       timeoutMs: 5_000,
     });
 

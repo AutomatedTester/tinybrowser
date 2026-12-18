@@ -35,6 +35,7 @@ const EMBEDDED_RENDERER_STACK_BYTES: usize = 8 * 1024 * 1024;
 pub struct EmbeddedCarrier {
     prompt_handler: Option<Arc<PromptHandler>>,
     turn_budget: std::time::Duration,
+    expose_gc: bool,
 }
 
 impl Default for EmbeddedCarrier {
@@ -49,6 +50,7 @@ impl EmbeddedCarrier {
         Self {
             prompt_handler: None,
             turn_budget: renderer::TURN_SCRIPT_BUDGET,
+            expose_gc: false,
         }
     }
 
@@ -56,6 +58,13 @@ impl EmbeddedCarrier {
     #[must_use]
     pub const fn with_turn_budget(mut self, turn_budget: std::time::Duration) -> Self {
         self.turn_budget = turn_budget;
+        self
+    }
+
+    // https://testutils.spec.whatwg.org/#the-testutils-namespace — test harnesses opt in to exposing `globalThis.gc` so WPT GC crash tests invoke QuickJS GC directly.
+    #[must_use]
+    pub const fn with_expose_gc(mut self, expose_gc: bool) -> Self {
+        self.expose_gc = expose_gc;
         self
     }
 
@@ -85,6 +94,7 @@ impl RendererCarrier for EmbeddedCarrier {
         kill: watch::Receiver<bool>,
     ) -> Pin<Box<dyn Future<Output = io::Result<RendererLink>> + Send + '_>> {
         let turn_budget = self.turn_budget;
+        let expose_gc = self.expose_gc;
         Box::pin(async move {
             let (to_renderer, to_renderer_rx) = exchange::pair(FRAME_CAPACITY, FRAME_CAPACITY);
             let (from_renderer_tx, from_renderer) = exchange::pair(FRAME_CAPACITY, FRAME_CAPACITY);
@@ -103,6 +113,7 @@ impl RendererCarrier for EmbeddedCarrier {
                     kill,
                     broken,
                     turn_budget,
+                    expose_gc,
                 }
                 .run(),
             );
@@ -133,6 +144,7 @@ impl RendererCarrier for EmbeddedCarrier {
                                     kill,
                                     broken,
                                     turn_budget,
+                                    expose_gc,
                                 }
                                 .run(),
                             ),
@@ -157,6 +169,7 @@ impl RendererCarrier for EmbeddedCarrier {
 
 struct EmbeddedClient {
     inner: Arc<ClientInner>,
+    expose_gc: bool,
 }
 
 type Pending = Box<dyn FnOnce(Result<ServiceReply, exchange::Error>) + Send + 'static>;
@@ -166,6 +179,7 @@ struct ClientInner {
     services: Arc<dyn SyncServiceHost>,
     pending: Mutex<HashMap<RequestId, Pending>>,
     next: AtomicU64,
+    session_thread: std::thread::ThreadId,
 }
 
 impl ClientInner {
@@ -229,6 +243,10 @@ impl HostClient for EmbeddedClient {
         self.inner.services.clock()
     }
 
+    fn expose_gc(&self) -> bool {
+        self.expose_gc
+    }
+
     fn start_dial(
         &self,
         assignment: RendererAssignmentId,
@@ -255,23 +273,39 @@ impl HostClient for EmbeddedClient {
         })
     }
 
-    // https://fetch.spec.whatwg.org/#synchronous-flag — the renderer session and the host share this thread, so a network blocking dial can never be settled by the same thread; fail it now instead of waiting out the deadline.
+    // https://fetch.spec.whatwg.org/#synchronous-flag — the session thread routes dial replies to their completions, so a network blocking dial issued on it can never be settled and fails now instead of waiting out the deadline; a worker thread blocks on its own completion while the session thread keeps routing.
     // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/extension_protocols.cc — an extension package is already in memory, so a module worker's blocking import is served from it without a network round trip.
     fn dial_blocking(
         &self,
         assignment: RendererAssignmentId,
         request: DialRequest,
-        _timeout: std::time::Duration,
+        timeout: std::time::Duration,
     ) -> Result<renderer::DialOutcome, DialFailure> {
-        if request.url.scheme() != crate::extension::EXTENSION_SCHEME {
-            return Err(DialFailure::Connect);
+        if std::thread::current().id() == self.inner.session_thread {
+            if request.url.scheme() != crate::extension::EXTENSION_SCHEME {
+                return Err(DialFailure::Connect);
+            }
+            return match self.inner.services.call(
+                assignment,
+                ServiceCall::Network(NetworkCall::Dial(Box::new(request))),
+            ) {
+                Some(ServiceReply::Dial(outcome)) => *outcome,
+                Some(_) | None => Err(DialFailure::Connect),
+            };
         }
-        match self.inner.services.call(
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let cancel = self.start_dial(
             assignment,
-            ServiceCall::Network(NetworkCall::Dial(Box::new(request))),
-        ) {
-            Some(ServiceReply::Dial(outcome)) => *outcome,
-            Some(_) | None => Err(DialFailure::Connect),
+            request,
+            Box::new(move |outcome| {
+                let _ = send.send(outcome);
+            }),
+        );
+        if let Ok(outcome) = receive.recv_timeout(timeout) {
+            outcome
+        } else {
+            cancel();
+            Err(DialFailure::Timeout)
         }
     }
 }
@@ -285,6 +319,7 @@ struct Drive {
     kill: watch::Receiver<bool>,
     broken: watch::Sender<bool>,
     turn_budget: std::time::Duration,
+    expose_gc: bool,
 }
 
 impl Drive {
@@ -298,6 +333,7 @@ impl Drive {
             mut kill,
             broken,
             turn_budget,
+            expose_gc,
         } = self;
         let mut inbox = inbox;
         let Ok(services) = services.await else {
@@ -310,7 +346,9 @@ impl Drive {
                 services,
                 pending: Mutex::new(HashMap::new()),
                 next: AtomicU64::new(1),
+                session_thread: std::thread::current().id(),
             }),
+            expose_gc,
         });
         let mut session = Session::new(
             Arc::clone(&stop),
@@ -532,6 +570,10 @@ mod tests {
                 let body = match request.url.path() {
                     "/a" => "<!doctype html><title>a</title>",
                     "/b" => "<!doctype html><title>b</title>",
+                    "/popup" => "<!doctype html><iframe src=\"/frame\"></iframe>",
+                    "/frame" => {
+                        "<!doctype html><script>parent.__iframe_opener_null = window.opener === null;</script>"
+                    }
                     _ => "<!doctype html><title>test</title>",
                 };
                 let mut headers = net::HeaderMap::new();
@@ -712,6 +754,158 @@ mod tests {
                 browser.close().await.expect("browser closes");
             },
             "a worker's WebSocket open panicked or never reached the browser runtime",
+        )
+        .await;
+    }
+
+    // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
+    struct WorkerScriptTransport;
+
+    impl net::Transport for WorkerScriptTransport {
+        fn exchange(
+            &self,
+            request: net::WireRequest,
+            _budget: net::HopBudget,
+        ) -> Pin<Box<dyn Future<Output = Result<net::WireResponse, net::NetError>> + Send + '_>>
+        {
+            Box::pin(async move {
+                let (body, content_type) = match request.url.path() {
+                    "/mod.js" => (
+                        "postMessage('module-ok');",
+                        "text/javascript; charset=utf-8",
+                    ),
+                    "/classic.js" => (
+                        "importScripts('https://example.test/imported.js'); postMessage(globalThis.imported);",
+                        "text/javascript; charset=utf-8",
+                    ),
+                    "/imported.js" => (
+                        "globalThis.imported = 'classic-ok';",
+                        "text/javascript; charset=utf-8",
+                    ),
+                    "/shared.js" => (
+                        "onconnect = (event) => { const port = event.ports[0]; port.onmessage = () => port.postMessage('shared-ok'); };",
+                        "text/javascript; charset=utf-8",
+                    ),
+                    _ => (
+                        "<!doctype html><title>page</title>",
+                        "text/html; charset=utf-8",
+                    ),
+                };
+                let mut headers = net::HeaderMap::new();
+                headers
+                    .append("content-type", content_type)
+                    .expect("a valid content type");
+                Ok(net::WireResponse {
+                    status: 200,
+                    headers,
+                    body: net::buffered_body(bytes::Bytes::from_static(body.as_bytes())),
+                    http2: false,
+                    address_space: net::AddressSpace::Public,
+                })
+            })
+        }
+
+        fn websocket(
+            &self,
+            _request: net::WireWebSocketRequest,
+            _budget: net::HopBudget,
+        ) -> Pin<Box<dyn Future<Output = Result<net::WireWebSocket, net::NetError>> + Send + '_>>
+        {
+            Box::pin(async {
+                Err(net::NetError::Transport(net::TransportError::Connect(
+                    "the test transport has no sockets".into(),
+                )))
+            })
+        }
+    }
+
+    fn open_worker_scripts() -> Browser {
+        Browser::new(BrowserOptions {
+            config: BrowserConfig {
+                profile: Profile::default(),
+                network: net::AgentOptions::default(),
+                renderer_call_policy: RendererCallPolicy::default(),
+                ..BrowserConfig::default()
+            },
+            persistence: ProfilePersistence::Memory,
+            transport: TransportConfig::Custom(Arc::new(|| {
+                Arc::new(WorkerScriptTransport) as Arc<dyn net::Transport>
+            })),
+            carrier: Arc::new(EmbeddedCarrier::new()),
+            permission_request: None,
+            extension_test: false,
+        })
+        .expect("browser opens")
+    }
+
+    // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model — a worker thread's blocking module and importScripts loads settle through the session thread's reply routing, so each worker reports its message instead of failing its script load.
+    #[tokio::test(flavor = "current_thread")]
+    async fn embedded_workers_load_network_scripts_on_worker_threads() {
+        run_embedded(
+            Duration::from_secs(30),
+            async {
+                let browser = open_worker_scripts();
+                let tab = open_page(&browser, "https://example.test/page").await;
+                tab.execute_script(page(
+                    r"
+                    window.moduleResult = null;
+                    window.classicResult = null;
+                    window.sharedResult = null;
+                    const moduleWorker = new Worker('https://example.test/mod.js', { type: 'module' });
+                    moduleWorker.onmessage = (event) => { window.moduleResult = event.data; };
+                    moduleWorker.onerror = (event) => { window.moduleResult = 'error:' + event.message; };
+                    const classicWorker = new Worker('https://example.test/classic.js');
+                    classicWorker.onmessage = (event) => { window.classicResult = event.data; };
+                    classicWorker.onerror = (event) => { window.classicResult = 'error:' + event.message; };
+                    const sharedWorker = new SharedWorker('https://example.test/shared.js', { type: 'module' });
+                    sharedWorker.port.onmessage = (event) => { window.sharedResult = event.data; };
+                    sharedWorker.onerror = (event) => { window.sharedResult = 'error:' + event.message; };
+                    sharedWorker.port.start();
+                    sharedWorker.port.postMessage('ping');
+                    ",
+                ))
+                .await
+                .expect("the workers start");
+
+                let answered = tab
+                    .run_until_js_true(RunUntilJsTrueOptions {
+                        frame: FrameId::MAIN,
+                        source: ScriptSource::Page(
+                            "window.moduleResult !== null && window.classicResult !== null && window.sharedResult !== null",
+                        ),
+                        timeout: Some(Duration::from_secs(10)),
+                    })
+                    .await
+                    .expect("the workers report");
+                assert!(answered, "a worker never reported its message");
+                assert_eq!(
+                    string(
+                        tab.execute_script(page("window.moduleResult"))
+                            .await
+                            .expect("the module result")
+                    ),
+                    "module-ok"
+                );
+                assert_eq!(
+                    string(
+                        tab.execute_script(page("window.classicResult"))
+                            .await
+                            .expect("the classic result")
+                    ),
+                    "classic-ok"
+                );
+                assert_eq!(
+                    string(
+                        tab.execute_script(page("window.sharedResult"))
+                            .await
+                            .expect("the shared result")
+                    ),
+                    "shared-ok"
+                );
+
+                browser.close().await.expect("browser closes");
+            },
+            "an embedded worker script load hung or failed",
         )
         .await;
     }
@@ -1573,6 +1767,53 @@ mod tests {
                 browser.close().await.expect("browser closes");
             },
             "independent tabs did not spend or reclaim renderers by browsing context group",
+        )
+        .await;
+    }
+
+    // https://html.spec.whatwg.org/multipage/window-object.html#dom-opener — only an auxiliary browsing context has an opener; an iframe inside a popup does not inherit its tab's opener.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_iframe_inside_a_popup_has_no_opener() {
+        run_embedded(
+            Duration::from_secs(60),
+            async {
+                let browser = open(Arc::new(EmbeddedCarrier::new()));
+                let handle = browser.handle();
+                let first = open_page(&browser, "https://example.test/a").await;
+
+                first
+                    .execute_script(page(
+                        "window.__popup = window.open('https://example.test/popup'); !!window.__popup",
+                    ))
+                    .await
+                    .expect("the popup opens");
+                let popup_id = handle
+                    .all_tabs()
+                    .expect("tabs")
+                    .into_iter()
+                    .find(|id| *id != first.id())
+                    .expect("the popup is a tab");
+                let popup = handle.tab(popup_id).expect("the popup handle");
+                let opener = popup
+                    .execute_script(page("window.opener !== null"))
+                    .await
+                    .expect("the popup opener is readable");
+                assert!(
+                    matches!(opener, RemoteValue::Bool(true)),
+                    "the popup top-level window has an opener: {opener:?}"
+                );
+                let loaded = popup
+                    .run_until_js_true(RunUntilJsTrueOptions {
+                        frame: FrameId::MAIN,
+                        source: ScriptSource::Page("window.__iframe_opener_null === true"),
+                        timeout: Some(Duration::from_secs(10)),
+                    })
+                    .await
+                    .expect("the popup iframe loads");
+                assert!(loaded, "an iframe inside a popup has no opener");
+                browser.close().await.expect("browser closes");
+            },
+            "an iframe inside a popup inherited its tab's opener",
         )
         .await;
     }

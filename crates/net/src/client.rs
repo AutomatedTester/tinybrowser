@@ -760,6 +760,7 @@ impl Agent {
         }
         // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch — prompted credentials belong to the hop that challenged, never to a later redirect
         let mut credentials = request.credentials;
+        let mut upgraded_redirect: Option<Url> = None;
 
         loop {
             let prompted = credentials.take();
@@ -789,14 +790,15 @@ impl Agent {
                     .get_all("referrer-policy")
                     .filter_map(|value| std::str::from_utf8(value).ok()),
             );
-            let next = match classify_response(&self.preflight_cache, response, &url, &dial, &hop)?
-            {
-                HopOutcome::Final(mut response) => {
-                    response.cookies_stored = stored_any;
-                    return Ok(*response);
-                }
-                HopOutcome::Redirect { next } => next,
-            };
+            let mut next =
+                match classify_response(&self.preflight_cache, response, &url, &dial, &hop)? {
+                    HopOutcome::Final(mut response) => {
+                        response.cookies_stored = stored_any;
+                        response.upgraded_redirect = upgraded_redirect;
+                        return Ok(*response);
+                    }
+                    HopOutcome::Redirect { next } => next,
+                };
             if let Some(policy) = redirect_policy {
                 referrer_policy = policy;
                 hop.referrer_policy = policy;
@@ -805,12 +807,13 @@ impl Agent {
                 return Err(NetError::RedirectLimit);
             }
             if let Some(gate) = dial.on_redirect {
-                match gate(&next, followed + 1, hop_status) {
-                    RedirectDecision::Follow => {}
-                    RedirectDecision::Block { url } => {
-                        return Err(NetError::RedirectBlocked { url });
-                    }
-                }
+                next = apply_redirect_gate(
+                    gate,
+                    next,
+                    followed + 1,
+                    hop_status,
+                    &mut upgraded_redirect,
+                )?;
             }
             cross_site_redirect |= !cookies::schemeful_same_site(&url, &next);
             apply_redirect_policy(hop_status, &url, &next, &mut hop);
@@ -938,6 +941,7 @@ impl Agent {
             crossed_origin: hop.crossed_origin,
             cookies_stored: false,
             address_space,
+            upgraded_redirect: None,
         };
         if send_credentials {
             response.cookies_stored = self.store_set_cookie_lines(
@@ -956,6 +960,8 @@ impl Agent {
 pub enum RedirectDecision {
     Follow,
     Block { url: Url },
+    // https://www.w3.org/TR/upgrade-insecure-requests/#upgrade-request — an insecure redirect hop is rewritten to https and followed.
+    Upgrade { url: Url },
 }
 
 pub type RedirectGate = Arc<dyn Fn(&Url, u32, u16) -> RedirectDecision + Send + Sync>;
@@ -1227,6 +1233,26 @@ pub fn redirect_to_bodyless_get(status: u16, method: &Method) -> bool {
 }
 
 // https://fetch.spec.whatwg.org/#http-redirect-fetch
+fn apply_redirect_gate(
+    gate: &RedirectGate,
+    next: Url,
+    hop: u32,
+    status: u16,
+    upgraded_redirect: &mut Option<Url>,
+) -> Result<Url, NetError> {
+    match gate(&next, hop, status) {
+        RedirectDecision::Follow => Ok(next),
+        RedirectDecision::Block { url } => Err(NetError::RedirectBlocked { url }),
+        RedirectDecision::Upgrade { mut url } => {
+            upgraded_redirect.get_or_insert_with(|| url.clone());
+            if url.set_scheme("https").is_err() {
+                return Err(NetError::RedirectBlocked { url });
+            }
+            Ok(url)
+        }
+    }
+}
+
 fn apply_redirect_policy(status: u16, current: &Url, next: &Url, hop: &mut Hop) {
     if redirect_to_bodyless_get(status, &hop.method) {
         hop.method = Method::GET;
@@ -1863,9 +1889,16 @@ pub struct Response {
     cookies_stored: bool,
     // https://wicg.github.io/private-network-access/#ip-address-space
     address_space: crate::AddressSpace,
+    // https://www.w3.org/TR/upgrade-insecure-requests/#upgrade-request — pre-upgrade URL of an insecure redirect hop for Report-Only CSP.
+    upgraded_redirect: Option<Url>,
 }
 
 impl Response {
+    #[must_use]
+    pub fn upgraded_redirect(&self) -> Option<&Url> {
+        self.upgraded_redirect.as_ref()
+    }
+
     #[must_use]
     pub fn status(&self) -> u16 {
         self.status

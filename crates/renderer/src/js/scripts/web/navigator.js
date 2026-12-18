@@ -315,6 +315,11 @@
       }
       const extracted = __tbExtractBody(data === undefined ? null : data);
       const bytes = extracted.bytes === null ? new __tbUint8Array(0) : extracted.bytes;
+      // https://www.w3.org/TR/mixed-content/#should-block-fetch
+      if (host.__tbBeaconBlockedByMixedContent !== undefined
+          && host.__tbBeaconBlockedByMixedContent(resolved)) {
+        return false;
+      }
       // https://w3c.github.io/beacon/#sec-sendBeacon-method
       if (quota.bytes + bytes.length > 65536) return false;
       quota.bytes += bytes.length;

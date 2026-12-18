@@ -815,6 +815,7 @@ impl DialTask {
                         user_activated: true
                     }
                 ),
+                download: false,
             };
             rt::spawn(async move {
                 let _result = handle
@@ -1739,6 +1740,7 @@ fn window_initiator(
         referrer_policy,
         secure_context,
         user_activated,
+        download: false,
     })
 }
 
@@ -2127,8 +2129,12 @@ async fn route_window_call(
             .navigate(name, url, payload, opener, source)
             .await?;
         }
-        BrowsingContextCall::NavigateTopLevel { url, source } => {
-            route_navigate_top_level(context, assignment, id, url, source).await?;
+        BrowsingContextCall::NavigateTopLevel {
+            url,
+            source,
+            payload,
+        } => {
+            route_navigate_top_level(context, assignment, id, url, source, payload).await?;
         }
         BrowsingContextCall::FrameCreated {
             frame,
@@ -2194,6 +2200,7 @@ async fn route_navigate_top_level(
     id: RequestId,
     url: Url,
     source: renderer::NavigationSource,
+    payload: renderer::NavigationPayload,
 ) -> Result<(), RendererViolation> {
     let Some(tab) = assignment.tab() else {
         return Err(RendererViolation);
@@ -2206,10 +2213,10 @@ async fn route_navigate_top_level(
             renderer::OpenerPolicy::Keep,
         )?;
         if let Ok(handle) = context.browser.tab(tab) {
+            let guard = handle.begin_pending_navigation();
             rt::spawn(async move {
-                let _result = handle
-                    .goto_from(url.as_str(), initiator, renderer::NavigationPayload::get())
-                    .await;
+                let _guard = guard;
+                let _result = handle.goto_from(url.as_str(), initiator, payload).await;
             });
         }
     }
@@ -3609,7 +3616,11 @@ impl ServiceContext {
                 }
                 Some(ServiceReply::Unit)
             }
-            BrowsingContextCall::NavigateTopLevel { url, source } => {
+            BrowsingContextCall::NavigateTopLevel {
+                url,
+                source,
+                payload,
+            } => {
                 if let Some(url) = navigable_popup_url(url) {
                     let initiator = window_initiator(
                         &self.tabs,
@@ -3619,14 +3630,10 @@ impl ServiceContext {
                     )
                     .ok()?;
                     if let Ok(handle) = self.browser.tab(caller) {
+                        let guard = handle.begin_pending_navigation();
                         rt::spawn(async move {
-                            let _result = handle
-                                .goto_from(
-                                    url.as_str(),
-                                    initiator,
-                                    renderer::NavigationPayload::get(),
-                                )
-                                .await;
+                            let _guard = guard;
+                            let _result = handle.goto_from(url.as_str(), initiator, payload).await;
                         });
                     }
                 }
@@ -3648,7 +3655,9 @@ impl ServiceContext {
                         let initiator =
                             window_initiator(&self.tabs, assignment, source, opener).ok()?;
                         if let Ok(handle) = self.browser.tab(target) {
+                            let guard = handle.begin_pending_navigation();
                             rt::spawn(async move {
+                                let _guard = guard;
                                 let _result =
                                     handle.goto_from(url.as_str(), initiator, payload).await;
                             });
@@ -4107,6 +4116,31 @@ impl crate::service_worker::ServiceWorkerPort for LinkServiceWorkerPort {
             }
         })
     }
+
+    fn schedule_state(
+        &self,
+        assignment: RendererAssignmentId,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<renderer::ScheduleState, TabError>> + Send>,
+    > {
+        let client = self.client.clone();
+        Box::pin(async move {
+            let reply = client
+                .call(
+                    RendererCall::Command {
+                        assignment,
+                        command: RendererCommand::ScheduleState,
+                    },
+                    Queue::Data,
+                )
+                .await
+                .map_err(|_| TabError::RendererCrashed)?;
+            match reply.reply {
+                Reply::ScheduleState(result) => result,
+                _ => Err(TabError::ActorStopped),
+            }
+        })
+    }
 }
 
 async fn complete_handshake(
@@ -4184,11 +4218,93 @@ fn route_service_worker_call(
             scope,
             data,
             client_url,
+            ports,
+            worker_id,
         } => {
             let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
-            door.post_message(&scope, data)
+            door.post_message(&scope, data, ports, worker_id)
         }
+        ServiceWorkerCall::PortRegister {
+            frame,
+            client_url,
+            endpoint,
+        } => {
+            let door = ServiceWorkerDoor::open(context, assignment, &broker, frame, &client_url)?;
+            Ok(ServiceWorkerReply::PortRegistered(Some(
+                door.register_port(endpoint),
+            )))
+        }
+        ServiceWorkerCall::WorkerPortRegister {
+            worker,
+            client,
+            endpoint,
+        } => Ok(ServiceWorkerReply::PortRegistered(
+            broker.register_worker_port(worker, &client, endpoint, context.renderer),
+        )),
+        ServiceWorkerCall::PortPost { token, data } => {
+            broker.post_port(&token, data, context.renderer);
+            Ok(ServiceWorkerReply::Unit)
+        }
+        ServiceWorkerCall::FocusFrame { frame } => {
+            broker.focus_frame(context.renderer, assignment.id(), frame);
+            Ok(ServiceWorkerReply::Unit)
+        }
+        other => route_service_worker_worker_call(context, assignment, &broker, other),
+    }
+}
+
+fn route_service_worker_worker_call(
+    context: &ServiceContext,
+    assignment: &Assignment,
+    broker: &Arc<crate::service_worker::ServiceWorkerBroker>,
+    call: ServiceWorkerCall,
+) -> Result<ServiceWorkerReply, RendererViolation> {
+    match call {
         // https://w3c.github.io/ServiceWorker/#service-workerglobalscope-interface
+        ServiceWorkerCall::ClientCreated {
+            frame,
+            client_url,
+            frame_type,
+            focused,
+            visibility_state,
+        } => {
+            let Some(door) =
+                ServiceWorkerDoor::open_client(context, assignment, broker, frame, &client_url)
+            else {
+                return Ok(ServiceWorkerReply::ClientCreated(None));
+            };
+            Ok(ServiceWorkerReply::ClientCreated(Some(
+                door.client_created(&frame_type, focused, &visibility_state),
+            )))
+        }
+        ServiceWorkerCall::Clients {
+            worker,
+            include_uncontrolled,
+            client_type,
+        } => Ok(ServiceWorkerReply::Clients(broker.clients_for_worker(
+            worker,
+            context.renderer,
+            include_uncontrolled,
+            client_type.as_deref(),
+        ))),
+        ServiceWorkerCall::WorkerClientCreated {
+            frame,
+            client_url,
+            client_type,
+        } => {
+            let Some(door) =
+                ServiceWorkerDoor::open_client(context, assignment, broker, frame, &client_url)
+            else {
+                return Ok(ServiceWorkerReply::ClientCreated(None));
+            };
+            Ok(ServiceWorkerReply::ClientCreated(Some(
+                door.worker_client_created(&client_type),
+            )))
+        }
+        ServiceWorkerCall::Claim { worker } => {
+            broker.claim(worker, context.renderer);
+            Ok(ServiceWorkerReply::Unit)
+        }
         ServiceWorkerCall::SkipWaiting { worker } => {
             broker.skip_waiting(worker, context.renderer);
             Ok(ServiceWorkerReply::Unit)
@@ -4197,8 +4313,9 @@ fn route_service_worker_call(
             worker,
             client,
             data,
+            ports,
         } => {
-            broker.client_message(worker, &client, data, context.renderer);
+            broker.client_message(worker, &client, data, ports, context.renderer);
             Ok(ServiceWorkerReply::Unit)
         }
         ServiceWorkerCall::ScriptLoaded { worker, loaded } => {
@@ -4222,6 +4339,16 @@ fn route_service_worker_call(
             broker.extension_event_dispatched(worker, context.renderer);
             Ok(ServiceWorkerReply::Unit)
         }
+        ServiceWorkerCall::Register { .. }
+        | ServiceWorkerCall::GetRegistration { .. }
+        | ServiceWorkerCall::GetRegistrations { .. }
+        | ServiceWorkerCall::Update { .. }
+        | ServiceWorkerCall::Unregister { .. }
+        | ServiceWorkerCall::PostMessage { .. }
+        | ServiceWorkerCall::PortRegister { .. }
+        | ServiceWorkerCall::WorkerPortRegister { .. }
+        | ServiceWorkerCall::PortPost { .. }
+        | ServiceWorkerCall::FocusFrame { .. } => Err(RendererViolation),
     }
 }
 
@@ -4244,7 +4371,10 @@ impl ServiceWorkerDoor {
         let Some(tab) = assignment.tab() else {
             return Err(RendererViolation);
         };
-        if frame != FrameId::MAIN && context.tabs.frame_parent(tab, frame).is_none() {
+        if frame != FrameId::MAIN
+            && frame.as_worker().is_none()
+            && context.tabs.frame_parent(tab, frame).is_none()
+        {
             return Err(RendererViolation);
         }
         let url = Url::parse(client_url).map_err(|_| RendererViolation)?;
@@ -4259,6 +4389,31 @@ impl ServiceWorkerDoor {
                 space,
             },
             storage: service_worker_storage(&context.tabs, assignment, client_url)?,
+            client_url: client_url.to_owned(),
+        })
+    }
+
+    // https://w3c.github.io/ServiceWorker/#service-worker-client-concept — realm bootstrap registers its client before the async FrameAttached notice reaches TabRegistry, so an unattached child frame must not be treated as a renderer violation.
+    fn open_client(
+        context: &ServiceContext,
+        assignment: &Assignment,
+        broker: &Arc<crate::service_worker::ServiceWorkerBroker>,
+        frame: FrameId,
+        client_url: &str,
+    ) -> Option<Self> {
+        assignment.tab()?;
+        let url = Url::parse(client_url).ok()?;
+        let space = assignment.address_space(&context.tabs, &web_origin::from_url(&url));
+        let storage = service_worker_storage(&context.tabs, assignment, client_url).ok()?;
+        Some(Self {
+            broker: Arc::clone(broker),
+            client: crate::service_worker::ClientRef {
+                renderer: context.renderer,
+                assignment: assignment.id(),
+                frame,
+                space,
+            },
+            storage,
             client_url: client_url.to_owned(),
         })
     }
@@ -4340,11 +4495,58 @@ impl ServiceWorkerDoor {
         })
     }
 
+    // https://w3c.github.io/ServiceWorker/#service-worker-client-concept
+    fn client_created(
+        self,
+        frame_type: &str,
+        focused: bool,
+        visibility_state: &str,
+    ) -> service_workers::RegisteredClient {
+        self.broker.client_created(
+            self.storage.as_ref(),
+            self.client,
+            &self.client_url,
+            crate::service_worker::ClientShape {
+                frame_type,
+                client_type: "window",
+                visibility_state: Some(visibility_state.to_owned()),
+                focused: Some(focused),
+            },
+        )
+    }
+
+    // https://w3c.github.io/ServiceWorker/#service-worker-client-concept
+    fn worker_client_created(self, client_type: &str) -> service_workers::RegisteredClient {
+        self.broker.client_created(
+            self.storage.as_ref(),
+            self.client,
+            &self.client_url,
+            crate::service_worker::ClientShape {
+                frame_type: "none",
+                client_type,
+                visibility_state: None,
+                focused: None,
+            },
+        )
+    }
+
+    // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport
+    fn register_port(self, endpoint: Option<u64>) -> String {
+        self.broker.register_port(
+            self.storage.as_ref(),
+            self.client,
+            &self.client_url,
+            endpoint,
+        )
+    }
+
     // https://w3c.github.io/ServiceWorker/#service-worker-postmessage
     fn post_message(
         self,
         scope: &str,
         data: String,
+        ports: Vec<String>,
+        worker_id: Option<u64>,
     ) -> Result<ServiceWorkerReply, RendererViolation> {
         let Some(storage_key) = self.storage else {
             return Ok(ServiceWorkerReply::Error(
@@ -4353,10 +4555,15 @@ impl ServiceWorkerDoor {
         };
         let scope = parse_service_worker_url(scope)?;
         Ok(
-            if self
-                .broker
-                .post_message(&storage_key, &scope, &self.client_url, data, self.client)
-            {
+            if self.broker.post_message(
+                &storage_key,
+                &scope,
+                &self.client_url,
+                data,
+                ports,
+                worker_id,
+                self.client,
+            ) {
                 ServiceWorkerReply::Posted
             } else {
                 ServiceWorkerReply::Error(service_workers::JobError::NotFound)
@@ -4741,6 +4948,7 @@ mod tests {
             cookies_stored: false,
             referrer: None,
             address_space: space,
+            upgraded_redirect: None,
         }
     }
 

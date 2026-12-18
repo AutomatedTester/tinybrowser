@@ -643,6 +643,9 @@ impl Registry {
 
     // https://w3c.github.io/ServiceWorker/#service-worker-global-scope-skipwaiting
     pub fn skip_waiting(&mut self, worker: u64) {
+        if let Some(record) = self.workers.get_mut(&worker) {
+            record.skip_waiting = true;
+        }
         let Some(entry) = self
             .registrations
             .iter()
@@ -653,9 +656,6 @@ impl Registry {
         else {
             return;
         };
-        if let Some(worker) = self.workers.get_mut(&worker) {
-            worker.skip_waiting = true;
-        }
         let installing = self
             .registrations
             .get(&entry)
@@ -721,6 +721,21 @@ impl Registry {
             worker_type: worker.kind,
             state: worker.state,
         })
+    }
+
+    // https://w3c.github.io/ServiceWorker/#try-activate-algorithm — when an active worker loses its last controlled client, a waiting worker on that registration activates without skipWaiting.
+    pub fn try_activate_uncontrolled(&mut self, storage_key: &StorageKey, scope: &str) {
+        let key = (storage_key.clone(), scope.to_owned());
+        let Some(registration) = self.registrations.get(&key) else {
+            return;
+        };
+        let (Some(previous), Some(waiting)) = (registration.active, registration.waiting) else {
+            return;
+        };
+        self.actions
+            .push_back(Action::Terminate { worker: previous });
+        self.set_worker_state(previous, WorkerState::Redundant);
+        self.activate(&key, waiting);
     }
 
     // https://w3c.github.io/ServiceWorker/#try-activate-algorithm
@@ -1033,6 +1048,29 @@ pub struct ServiceWorkerClient {
     pub url: String,
 }
 
+// https://w3c.github.io/ServiceWorker/#clients-interface — the browser's record of one client a worker can name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientInfo {
+    pub id: ClientId,
+    pub url: String,
+    #[serde(rename = "type")]
+    pub client_type: String,
+    pub frame_type: String,
+    // https://w3c.github.io/ServiceWorker/#client-interface — only window clients report a visibility state and focus.
+    pub visibility_state: Option<String>,
+    pub focused: Option<bool>,
+}
+
+// https://w3c.github.io/ServiceWorker/#service-worker-client-concept — creating a client fixes its controller: the active worker of the registration whose scope matches its URL, if any.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegisteredClient {
+    pub info: ClientInfo,
+    pub controller: Option<WorkerSnapshot>,
+    pub scope: Option<String>,
+}
+
 // https://w3c.github.io/ServiceWorker/#extendableevent-interface — the browser sends every renderer and worker event through this one type.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ServiceWorkerEvent {
@@ -1058,6 +1096,8 @@ pub enum ServiceWorkerEvent {
         worker: u64,
         data: String,
         client: ServiceWorkerClient,
+        // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport — transferred ports ride the message as browser-owned tokens naming the sender's client.
+        ports: Vec<String>,
     },
     // https://w3c.github.io/ServiceWorker/#terminate-service-worker-algorithm
     Terminate {
@@ -1091,5 +1131,18 @@ pub enum ServiceWorkerEvent {
         client: ServiceWorkerClient,
         data: String,
         worker: WorkerSnapshot,
+        ports: Vec<String>,
+    },
+    // https://w3c.github.io/ServiceWorker/#clients-claim-algorithm — claiming a client replaces its controller.
+    ControllerChanged {
+        client: ServiceWorkerClient,
+        worker: Option<WorkerSnapshot>,
+    },
+    // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport — a transferred port's messages relay through the browser to the client that sent it.
+    PortMessage {
+        token: String,
+        data: String,
+        // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport — the transferred endpoint in the receiving renderer, whose peer is the port that receives.
+        endpoint: Option<u64>,
     },
 }

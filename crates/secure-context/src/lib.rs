@@ -37,6 +37,12 @@ pub fn is_secure_environment(url: &Url, creator: CreatorContext) -> bool {
 }
 
 // https://w3c.github.io/webappsec-secure-contexts/#is-origin-trustworthy
+#[must_use]
+pub fn is_potentially_trustworthy_origin(origin: &Origin) -> bool {
+    is_trustworthy_origin(origin)
+}
+
+// https://w3c.github.io/webappsec-secure-contexts/#is-origin-trustworthy
 fn is_trustworthy_origin(origin: &Origin) -> bool {
     let Origin::Tuple(scheme, host, _) = origin else {
         return false;

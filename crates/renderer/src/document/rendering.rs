@@ -33,11 +33,24 @@ impl Document {
     }
 
     // https://drafts.csswg.org/cssom-view/#run-the-scroll-steps
+    fn viewport_scroll_changed(&self, doc_id: u32, current: blitz_dom::Point<f64>) -> bool {
+        let previous = match self.last_viewport_scroll {
+            Some((id, point)) if id == doc_id => point,
+            _ => blitz_dom::Point::ZERO,
+        };
+        current != previous
+    }
+
+    // https://drafts.csswg.org/cssom-view/#run-the-scroll-steps
     fn scroll_events_pending(&self) -> bool {
         let world = self.world.borrow();
-        world
-            .main_document()
-            .is_some_and(|parsed| parsed.document.base.has_pending_scroll_events())
+        let Some(doc_id) = world.main_document_id() else {
+            return false;
+        };
+        world.main_document().is_some_and(|parsed| {
+            parsed.document.base.has_pending_scroll_events()
+                || self.viewport_scroll_changed(doc_id, parsed.document.base.viewport_scroll())
+        })
     }
 
     // https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events — a lifecycle change queued by a style resolve outside the rendering step still needs the next step to dispatch it.
@@ -75,13 +88,35 @@ impl Document {
 
     // https://drafts.csswg.org/cssom-view/#run-the-scroll-steps
     pub(crate) fn run_scroll_steps(&mut self) {
-        let events = {
+        let (events, observed) = {
             let world = self.world.borrow();
-            match world.main_document_mut() {
-                Some(mut parsed) => parsed.document.base.take_pending_scroll_events(),
-                None => Vec::new(),
+            match (world.main_document_id(), world.main_document_mut()) {
+                (Some(doc_id), Some(mut parsed)) => {
+                    let mut events = parsed.document.base.take_pending_scroll_events();
+                    let current = parsed.document.base.viewport_scroll();
+                    if self.viewport_scroll_changed(doc_id, current) {
+                        let has_viewport_scroll = events.iter().any(|event| {
+                            event.target == blitz_dom::ScrollEventTarget::Viewport
+                                && event.kind == blitz_dom::ScrollEventKind::Scroll
+                        });
+                        if !has_viewport_scroll {
+                            events.insert(
+                                0,
+                                blitz_dom::PendingScrollEvent {
+                                    target: blitz_dom::ScrollEventTarget::Viewport,
+                                    kind: blitz_dom::ScrollEventKind::Scroll,
+                                },
+                            );
+                        }
+                    }
+                    (events, Some((doc_id, current)))
+                }
+                _ => (Vec::new(), None),
             }
         };
+        if let Some(observed) = observed {
+            self.last_viewport_scroll = Some(observed);
+        }
         if events.is_empty() {
             return;
         }
@@ -142,12 +177,40 @@ impl Document {
             return true;
         }
         // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element — a script marked render-blocking blocks until the document executes it.
-        world
+        let rendered_node =
+            |id: crate::dom::tree::NodeId| id.document == parsed.id && rendered(id.node);
+        if world
             .doc()
             .state
-            .deferred_parser_scripts
-            .iter()
-            .any(|id| rendered(id.node))
+            .pending_blocking_script
+            .is_some_and(rendered_node)
+            || world
+                .doc()
+                .state
+                .deferred_parser_scripts
+                .iter()
+                .copied()
+                .any(rendered_node)
+        {
+            return true;
+        }
+        if self
+            .module_fetches
+            .pending_script_elements()
+            .any(rendered_node)
+            || self
+                .pending_module_evals
+                .iter()
+                .any(|eval| rendered_node(eval.element))
+        {
+            return true;
+        }
+        self.deferred_modules.iter().any(|module| match module {
+            super::DeferredModule::Waiting { element }
+            | super::DeferredModule::Ready { element, .. }
+            | super::DeferredModule::ErrorToRethrow { element, .. } => rendered_node(*element),
+            super::DeferredModule::Blocked(_) | super::DeferredModule::Failed(_) => false,
+        })
     }
 
     // https://drafts.csswg.org/cssom-view/#evaluate-media-queries-and-report-changes
@@ -210,10 +273,16 @@ impl Document {
     }
 
     // https://w3c.github.io/IntersectionObserver/#run-the-update-intersection-observations-steps
-    pub(crate) fn run_update_intersection_observations(&mut self, now: Instant) {
+    pub(crate) fn run_update_intersection_observations(
+        &mut self,
+        now: Instant,
+        implicit_clip: crate::js::ImplicitRootClip,
+    ) {
         let timestamp = self.performance_now_at(now);
-        self.fire_js(|js| js.update_intersection_observations(timestamp));
-        self.for_each_isolated_realm(|js| js.update_intersection_observations(timestamp));
+        self.fire_js(|js| js.update_intersection_observations(timestamp, implicit_clip));
+        self.for_each_isolated_realm(|js| {
+            js.update_intersection_observations(timestamp, implicit_clip)
+        });
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — a rendering update runs the same steps for every realm of the document.

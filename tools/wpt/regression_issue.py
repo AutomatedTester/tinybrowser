@@ -76,6 +76,10 @@ def result_verdict(result: dict) -> str:
     status = result.get("status", "")
     if status in ("INFRA", "FLAKY", "SKIP"):
         return status
+    if status == "ERROR" and "http.client.ResponseNotReady" in (
+        result.get("message") or ""
+    ):
+        return "INFRA"
     expected = result.get("expected")
     if status in ("TIMEOUT", "ERROR", "CRASH"):
         return "PASS" if expected == status else status
@@ -834,6 +838,17 @@ def selftest() -> None:
     assert merged_retry_status([{"status": "FAIL"}, {"status": "FAIL"}]) == "FAIL"
     assert merged_retry_status([{"status": "FAIL"}, {"status": "PASS"}]) == "FLAKY"
     assert merged_retry_status([{"status": "INFRA"}, {"status": "INFRA"}]) == "INFRA"
+    transport_error = {
+        "status": "ERROR",
+        "message": "Traceback...\nhttp.client.ResponseNotReady: Idle\n",
+    }
+    assert (
+        merged_retry_status(
+            [transport_error, {"status": "TIMEOUT"}, {"status": "TIMEOUT"}]
+        )
+        == "TIMEOUT"
+    )
+    assert merged_retry_status([transport_error, transport_error]) == "INFRA"
     assert merged_retry_status([{"status": "PASS"}, {"status": "SKIP"}]) == "FLAKY"
     assert not needs_retry({"status": "FAIL"})
     assert needs_retry({"status": "FAIL", "expected": "PASS"})

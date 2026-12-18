@@ -78,9 +78,14 @@ impl Engine {
                 document.gather_and_broadcast_active_resize_observations();
             }
         }
+        let implicit_clips = self.implicit_root_clips(&documents);
         for frame in &documents {
+            let clip = implicit_clips
+                .get(frame)
+                .copied()
+                .unwrap_or(crate::js::ImplicitRootClip::TopLevel);
             if let Some(document) = self.frames.get_mut(frame) {
-                document.run_update_intersection_observations(now);
+                document.run_update_intersection_observations(now, clip);
             }
         }
         // https://w3c.github.io/paint-timing/#mark-paint-timing — no paint timing entry type is exposed by this engine.
@@ -91,6 +96,156 @@ impl Engine {
         }
         self.reconcile_frames();
         self.screencast_after_rendering_update();
+    }
+
+    // https://w3c.github.io/IntersectionObserver/#compute-the-intersection
+    fn container_content_box(
+        &self,
+        parent_id: FrameId,
+        container: crate::dom::tree::NodeId,
+    ) -> Option<[f64; 4]> {
+        let parent_doc = self.frames.get(&parent_id)?;
+        let parent_world = parent_doc.world();
+        let parent_world = parent_world.borrow();
+        let rects = crate::js::element_client_rects(&parent_world, container);
+        let (b_left, b_top, b_width, b_height) = crate::js::bounding_rect(&rects)?;
+        let (inset_left, inset_top, inset_right, inset_bottom) = parent_world
+            .document(container)
+            .and_then(|parsed| {
+                let layout = parsed
+                    .document
+                    .base
+                    .get_node(container.node)?
+                    .final_layout();
+                Some((
+                    f64::from(layout.border.left + layout.padding.left),
+                    f64::from(layout.border.top + layout.padding.top),
+                    f64::from(layout.border.right + layout.padding.right),
+                    f64::from(layout.border.bottom + layout.padding.bottom),
+                ))
+            })
+            .unwrap_or((0.0, 0.0, 0.0, 0.0));
+        let c_left = b_left + inset_left;
+        let c_top = b_top + inset_top;
+        let c_right = (b_left + b_width - inset_right).max(c_left);
+        let c_bottom = (b_top + b_height - inset_bottom).max(c_top);
+        Some([c_left, c_top, c_right, c_bottom])
+    }
+
+    fn intersect_in_child(outer: [f64; 4], child: [f64; 4]) -> Option<[f64; 4]> {
+        let v_left = child[0].max(outer[0]);
+        let v_top = child[1].max(outer[1]);
+        let v_right = child[2].min(outer[2]);
+        let v_bottom = child[3].min(outer[3]);
+        if v_left >= v_right || v_top >= v_bottom {
+            return None;
+        }
+        Some([
+            v_left - child[0],
+            v_top - child[1],
+            v_right - child[0],
+            v_bottom - child[1],
+        ])
+    }
+
+    fn frame_parent_relations(
+        &self,
+        documents: &[FrameId],
+    ) -> Vec<(FrameId, Option<(FrameId, crate::dom::tree::NodeId)>)> {
+        let shared = self.runtime.shared.lock();
+        documents
+            .iter()
+            .map(|&frame| {
+                let parent = shared
+                    .tree
+                    .parent(frame)
+                    .and_then(|parent| shared.tree.container(frame).map(|c| (parent, c)));
+                (frame, parent)
+            })
+            .collect()
+    }
+
+    // https://w3c.github.io/IntersectionObserver/#compute-the-intersection
+    fn implicit_root_clips(
+        &self,
+        documents: &[FrameId],
+    ) -> std::collections::HashMap<FrameId, crate::js::ImplicitRootClip> {
+        type RectMap = std::collections::HashMap<FrameId, Option<[f64; 4]>>;
+        let mut clips = std::collections::HashMap::with_capacity(documents.len());
+        let (mut visible, mut top_viewports, mut iframe_clips): (RectMap, RectMap, RectMap) = (
+            RectMap::with_capacity(documents.len()),
+            RectMap::with_capacity(documents.len()),
+            RectMap::with_capacity(documents.len()),
+        );
+        let mut top_origins = std::collections::HashMap::with_capacity(documents.len());
+        for (frame, parent) in self.frame_parent_relations(documents) {
+            let Some(document) = self.frames.get(&frame) else {
+                continue;
+            };
+            let Some((parent_id, container)) = parent else {
+                let rect = [
+                    0.0,
+                    0.0,
+                    f64::from(document.viewport.width),
+                    f64::from(document.viewport.height),
+                ];
+                visible.insert(frame, Some(rect));
+                top_viewports.insert(frame, Some(rect));
+                iframe_clips.insert(frame, None);
+                top_origins.insert(frame, document.dial_initiator());
+                clips.insert(frame, crate::js::ImplicitRootClip::TopLevel);
+                continue;
+            };
+            let top_origin = top_origins
+                .get(&parent_id)
+                .cloned()
+                .unwrap_or_else(|| document.dial_initiator());
+            let cross_origin = top_origin != document.dial_initiator();
+            top_origins.insert(frame, top_origin);
+            let container_box = self.container_content_box(parent_id, container);
+            let child_visible = visible
+                .get(&parent_id)
+                .copied()
+                .flatten()
+                .zip(container_box)
+                .and_then(|(outer, child)| Self::intersect_in_child(outer, child));
+            let child_top = top_viewports
+                .get(&parent_id)
+                .copied()
+                .flatten()
+                .zip(container_box)
+                .map(|(top, child)| {
+                    [
+                        top[0] - child[0],
+                        top[1] - child[1],
+                        top[2] - child[0],
+                        top[3] - child[1],
+                    ]
+                });
+            let child_iframe_clip = container_box.and_then(|child| {
+                let outer = iframe_clips
+                    .get(&parent_id)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(child);
+                Self::intersect_in_child(outer, child)
+            });
+            visible.insert(frame, child_visible);
+            top_viewports.insert(frame, child_top);
+            iframe_clips.insert(frame, child_iframe_clip);
+            let clip = match (cross_origin, child_visible, child_top, child_iframe_clip) {
+                (true, Some(rect), _, _) => crate::js::ImplicitRootClip::CrossOrigin { rect },
+                (false, _, Some(top_viewport), Some(ancestor_clip)) => {
+                    crate::js::ImplicitRootClip::SameOrigin {
+                        top_viewport,
+                        ancestor_clip,
+                    }
+                }
+                _ => crate::js::ImplicitRootClip::ClippedOut { cross_origin },
+            };
+            clips.insert(frame, clip);
+        }
+        clips
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering — a container document sorts before its children, and siblings sort in the shadow-including tree order of their containers. A document with no container (an auxiliary browsing context) may sort anywhere, so it starts its own tree.
@@ -252,8 +407,8 @@ mod tests {
             mount(
                 &mut engine,
                 &format!(
-                    "<!doctype html>{link}\
-                     <script>window.frames = 0; requestAnimationFrame(() => {{ frames += 1; }})</script>"
+                    "<!doctype html>\
+                     <script>window.frames = 0; requestAnimationFrame(() => {{ frames += 1; }})</script>{link}"
                 ),
             );
             let _ = engine.drain_ready();

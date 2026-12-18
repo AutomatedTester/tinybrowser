@@ -190,6 +190,7 @@ impl Document {
                                 cookies_stored: false,
                                 referrer: None,
                                 address_space: net::AddressSpace::Public,
+                                upgraded_redirect: None,
                             },
                         });
                     } else {
@@ -213,19 +214,21 @@ impl Document {
         }
     }
 
+    fn run_timer_task(&mut self, id: crate::protocol::TimerId) {
+        self.record_event(RendererEvent::Timer(id));
+        if let Some(target) = self.refresh.take_due(id) {
+            self.fire_refresh(&target);
+        }
+        if let Some(Some((realm, js_id))) = self.timers.remove(id) {
+            self.js_timers.remove(&(realm, js_id));
+            self.fire_realm(realm, |js| js.fire_timer(js_id));
+        }
+        self.adopt_js_work();
+    }
+
     fn run_task(&mut self, task: Task) {
         match task {
-            Task::Timer(id) => {
-                self.record_event(RendererEvent::Timer(id));
-                if let Some(target) = self.refresh.take_due(id) {
-                    self.fire_refresh(&target);
-                }
-                if let Some(Some((realm, js_id))) = self.timers.remove(id) {
-                    self.js_timers.remove(&(realm, js_id));
-                    self.fire_realm(realm, |js| js.fire_timer(js_id));
-                }
-                self.adopt_js_work();
-            }
+            Task::Timer(id) => self.run_timer_task(id),
             Task::DialFinished(id, done) => {
                 if self.dials.settle(id) {
                     self.finish_dial(*done);
@@ -242,6 +245,7 @@ impl Document {
                 self.fire_fragment_hash_change(&old_url, &url);
             }
             Task::DocumentEnd => self.finish_document(),
+            Task::StylesheetSettled => self.resume_stylesheet_blocked_scripts(),
             Task::WindowMessage(message) => self.deliver_window_message(&message),
             Task::StorageEvent(event) => self.deliver_storage_event(&event),
             Task::RemoteMessage(message) => self.deliver_remote_message(&message),
@@ -317,9 +321,14 @@ impl Document {
     }
 
     // https://w3c.github.io/ServiceWorker/#serviceworkerregistration-interface
-    fn run_service_worker_notice(&mut self, notice: &str) {
+    pub(crate) fn run_service_worker_notice(&mut self, notice: &str) {
         self.fire_js(|js| js.deliver_service_worker_notice(notice));
         self.adopt_js_work();
+        if !notice.starts_with("{\"FlushUpdateFound\"") && !notice.starts_with("{\"ControllerSet\"")
+        {
+            self.fire_js(|js| js.deliver_service_worker_notice("{\"FlushUpdateFound\":{}}"));
+            self.adopt_js_work();
+        }
     }
 
     // https://websockets.spec.whatwg.org/#feedback-from-the-protocol

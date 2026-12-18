@@ -27,7 +27,7 @@ mod mutation;
 mod node;
 mod origin;
 mod performance;
-pub(crate) use node::document::prepare_classic_script;
+pub(crate) use node::document::{prepare_classic_script, prepare_parked_classic_script};
 mod parsing;
 mod range;
 mod selection;
@@ -713,9 +713,7 @@ fn install_worker_global_hosts(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Res
     host.set("__tbIsWorker", true)?;
     host.set("__tbIsSharedWorker", world.borrow().is_shared_worker())?;
     host.set("__tbIsServiceWorker", world.borrow().is_service_worker())?;
-    if world.borrow().is_service_worker() {
-        service_worker::install_worker(ctx, world)?;
-    }
+    service_worker::install_worker(ctx, world)?;
     host.set("__tbWorkerName", name)?;
     host.set("__tbWorkerURL", url)?;
     host.set("__tbWorkerModule", world.borrow().worker_is_module())?;

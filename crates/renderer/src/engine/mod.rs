@@ -913,6 +913,9 @@ impl Engine {
                         continue;
                     }
                 };
+                if !self.runtime.shared.lock().tree.is_alive(frame) {
+                    continue;
+                }
                 // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-creation-sandboxing-flags
                 let sandbox = self
                     .frames
@@ -2056,6 +2059,11 @@ impl Engine {
                     self.reconcile_frames();
                 }
             }
+            let unloads_pending = !self.pending_unloads.is_empty();
+            self.run_pending_unload_checks();
+            if unloads_pending {
+                ran = true;
+            }
             // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
             let now = self.runtime.now();
             let epoch = self.runtime.animation_epoch;
@@ -2244,6 +2252,49 @@ impl Engine {
             }
             ServiceWorkerEvent::ClientMessage { .. } => {
                 self.queue_service_worker_notice_to(&event, frame);
+            }
+            ServiceWorkerEvent::ControllerChanged { ref worker, .. } => {
+                // https://w3c.github.io/ServiceWorker/#clients-claim-algorithm — update the client's active controller before subsequent activation notices run on parent frames, while still queuing controllerchange as a task on the target frame.
+                let target = frame
+                    .filter(|frame| self.frames.contains_key(frame))
+                    .unwrap_or(FrameId::MAIN);
+                if let Some(document) = self.frames.get_mut(&target)
+                    && let Ok(json) = serde_json::to_string(&serde_json::json!({
+                        "ControllerSet": { "worker": worker }
+                    }))
+                {
+                    document.run_service_worker_notice(&json);
+                }
+                self.queue_service_worker_notice_to(&event, frame);
+            }
+            // https://html.spec.whatwg.org/multipage/web-messaging.html#messageport — a relayed port message posts from the transferred endpoint in this renderer, so its peer receives it in its own realm.
+            ServiceWorkerEvent::PortMessage { .. } => {
+                let endpoint = match &event {
+                    ServiceWorkerEvent::PortMessage { endpoint, .. } => *endpoint,
+                    _ => None,
+                };
+                match endpoint {
+                    Some(endpoint) => {
+                        let ServiceWorkerEvent::PortMessage { data, .. } = event else {
+                            return;
+                        };
+                        let message = crate::messaging::SerializedMessage::new(data, Vec::new());
+                        let mut shared = self.runtime.shared.lock();
+                        let before = shared.deliveries.len();
+                        let crate::messaging::Shared {
+                            ports: table,
+                            deliveries,
+                            ..
+                        } = &mut *shared;
+                        table.post(endpoint, message, deliveries);
+                        let woke = deliveries.len() > before;
+                        drop(shared);
+                        if woke {
+                            self.runtime.wake.notify_one();
+                        }
+                    }
+                    None => self.queue_service_worker_notice_to(&event, frame),
+                }
             }
         }
     }
@@ -2714,10 +2765,11 @@ impl Engine {
             let shared = self.runtime.shared.lock();
             (shared.tree.parent(child), shared.tree.container(child))
         };
+        let required_csp = self.determine_required_csp(child);
         // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes
         if let Some(markup) = &navigation.srcdoc {
             self.install_sandbox(child, navigation);
-            self.load_frame_srcdoc(child, initiator, markup);
+            self.load_frame_srcdoc(child, initiator, markup, required_csp.as_deref());
             if let (Some(embedder), Some(container)) = (embedder, container) {
                 self.mark_frame_load_pending(container, embedder);
             }
@@ -2737,7 +2789,7 @@ impl Engine {
             if blank {
                 // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-origin
                 self.install_sandbox(child, navigation);
-                self.keep_initial_blank(child, initiator);
+                self.keep_initial_blank(child, initiator, required_csp.as_deref());
             }
             if let (Some(embedder), Some(container)) = (embedder, container) {
                 self.mark_frame_load_pending(container, embedder);
@@ -2753,7 +2805,7 @@ impl Engine {
             document.navigate_fragment(&url);
             return NavOutcome::Fragment;
         }
-        if !self.load_frame_url(child, &url, initiator, navigation) {
+        if !self.load_frame_url(child, &url, initiator, navigation, required_csp) {
             return NavOutcome::KeptDocument;
         }
         if let (Some(embedder), Some(container)) = (embedder, container) {
@@ -2863,6 +2915,79 @@ impl Engine {
         net::determine_referrer(policy, &referrer, target)
     }
 
+    fn frame_origin(&self, frame: FrameId) -> url::Origin {
+        self.frames
+            .get(&frame)
+            .map_or_else(url::Origin::new_opaque, |document| {
+                document.world().borrow().doc().origin.clone()
+            })
+    }
+
+    // https://w3c.github.io/webappsec-cspee/#required-csp
+    fn determine_required_csp(&self, child: FrameId) -> Option<String> {
+        let (embedder, container) = {
+            let shared = self.runtime.shared.lock();
+            (shared.tree.parent(child), shared.tree.container(child))
+        };
+        let embedder = embedder?;
+        let document = self.frames.get(&embedder)?;
+        let candidate = container.and_then(|container| document.frame_csp(container));
+        let (inherited, origin) = {
+            let world = document.world();
+            let world = world.borrow();
+            (
+                world.doc().policy.required_csp.clone(),
+                world.doc().origin.clone(),
+            )
+        };
+        match candidate {
+            Some(value)
+                if crate::csp::List::valid_required_csp_value(
+                    &value,
+                    inherited.as_deref(),
+                    &origin,
+                ) =>
+            {
+                Some(value)
+            }
+            _ => inherited,
+        }
+    }
+
+    // https://w3c.github.io/webappsec-cspee/#html-integration
+    fn policy_with_required_csp(
+        mut policy: PolicyContainer,
+        required: Option<String>,
+        origin: &url::Origin,
+    ) -> PolicyContainer {
+        let Some(required) = required else {
+            return policy;
+        };
+        policy.required_csp = Some(required.clone());
+        let required_list = crate::csp::List::from_serialized_policy(&required);
+        if !required_list.subsumes(&policy.csp, origin) {
+            policy.csp.append(required_list);
+            policy.sandbox = policy.sandbox.union(policy.csp.sandbox_flags());
+        }
+        policy
+    }
+
+    fn apply_required_to_local(
+        &self,
+        child: FrameId,
+        required: Option<&str>,
+        origin: &url::Origin,
+    ) {
+        let Some(required) = required else {
+            return;
+        };
+        if let Some(document) = self.frames.get(&child) {
+            let policy = document.world().borrow().doc().policy.clone();
+            let policy = Self::policy_with_required_csp(policy, Some(required.to_owned()), origin);
+            document.world().borrow_mut().doc_mut().policy = policy;
+        }
+    }
+
     // https://html.spec.whatwg.org/multipage/browsers.html#determining-navigation-params-policy-container
     fn inherited_policy(&self, parent: FrameId) -> PolicyContainer {
         self.frames
@@ -2877,7 +3002,7 @@ impl Engine {
         }
     }
 
-    fn keep_initial_blank(&mut self, child: FrameId, parent: FrameId) {
+    fn keep_initial_blank(&mut self, child: FrameId, parent: FrameId, required_csp: Option<&str>) {
         let inherited = self.frames.get(&parent).map(|document| {
             let world = document.world();
             let world = world.borrow();
@@ -2898,6 +3023,8 @@ impl Engine {
             .is_some_and(Document::is_initial_blank)
         {
             self.inherit_policy(child, parent);
+            let origin = self.frame_origin(parent);
+            self.apply_required_to_local(child, required_csp, &origin);
             return;
         }
         let Some(document) = self.frames.get_mut(&child) else {
@@ -2913,6 +3040,8 @@ impl Engine {
             }
         }
         self.inherit_policy(child, parent);
+        let origin = self.frame_origin(parent);
+        self.apply_required_to_local(child, required_csp, &origin);
     }
 
     fn frame_src_applies(&self, child: FrameId, url: &Url) -> bool {
@@ -3015,12 +3144,20 @@ impl Engine {
     }
 
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes
+    fn ancestor_restricts_mixed_content(&self, child: FrameId) -> bool {
+        let parent = self.runtime.shared.lock().tree.parent(child);
+        self.ancestor_urls(parent)
+            .iter()
+            .any(|ancestor| ancestor.scheme() == "https")
+    }
+
     fn load_frame_url(
         &mut self,
         child: FrameId,
         url: &Url,
         initiator: FrameId,
         navigation: &FrameNavigation,
+        required_csp: Option<String>,
     ) -> bool {
         // https://w3c.github.io/webappsec-csp/#effective-directive-for-a-request
         let embedder = self.runtime.shared.lock().tree.parent(child);
@@ -3042,88 +3179,116 @@ impl Engine {
                 {
                     document.record_navigated(url);
                 }
-                self.keep_initial_blank(child, initiator);
+                self.keep_initial_blank(child, initiator, required_csp.as_deref());
             }
             "data" => {
                 self.install_sandbox(child, navigation);
-                self.load_data_frame(child, initiator, url, navigation);
+                self.load_data_frame(child, initiator, url, navigation, required_csp.as_deref());
             }
             "javascript" => self.load_javascript_frame_url(child, initiator, url),
             "blob" => {
                 self.install_sandbox(child, navigation);
-                self.load_blob_frame(child, initiator, url, navigation);
+                self.load_blob_frame(child, initiator, url, navigation, required_csp);
             }
             "http" | "https" | web_origin::EXTENSION_SCHEME => {
-                // https://github.com/privacycg/CHIPS#computing-the-cookie-partition-key
-                let top_level_navigation = {
-                    let shared = self.runtime.shared.lock();
-                    shared.tree.top_level(child) == child
-                };
-                if top_level_navigation
-                    && self.delegate_cross_site_navigation(child, initiator, url, navigation)
-                {
-                    return false;
-                }
-                // https://html.spec.whatwg.org/multipage/browsers.html#concept-origin
-                let origin = self
-                    .frames
-                    .get(&initiator)
-                    .map_or_else(|| web_origin::from_url(url), Document::dial_initiator);
-                // https://w3c.github.io/webappsec-referrer-policy/#determine-requests-referrer
-                let (referrer, referrer_policy) = self.navigation_referrer(initiator, navigation);
-                // https://w3c.github.io/webappsec-csp/#frame-ancestors-navigation-response
-                let (embedder, gate, ancestors) =
-                    if let (Some(embedder), Some(gate)) = (embedder, frame_gate) {
-                        (
-                            Some(embedder),
-                            Some(gate),
-                            self.ancestor_urls(Some(embedder)),
-                        )
-                    } else {
-                        (None, None, Vec::new())
-                    };
-                // https://html.spec.whatwg.org/multipage/webappapis.html#secure-contexts
-                let creator_secure = self
-                    .frames
-                    .get(&initiator)
-                    .map(|document| document.world().borrow().doc().policy.secure_context);
-                // https://html.spec.whatwg.org/multipage/webappapis.html#concept-settings-object-cross-origin-isolated-capability
-                let creator_isolated = self
-                    .frames
-                    .get(&initiator)
-                    .map(|document| document.world().borrow().doc().policy.cross_origin_isolated);
-                let partition_key =
-                    self.navigation_partition_key(initiator, url, top_level_navigation);
-                if let Some(document) = self.frames.get_mut(&child) {
-                    document.set_creator_secure_context(creator_secure);
-                    document.set_creator_cross_origin_isolated(creator_isolated);
-                    let mut request = crate::protocol::DialRequest::new(
-                        crate::protocol::RequestPolicy::FrameLoad,
-                        url,
-                        &origin,
-                    );
-                    request.frame = Some(child);
-                    request.partition_key = partition_key;
-                    if top_level_navigation {
-                        request.destination = net::Destination::Document {
-                            user_activated: navigation.user_activated,
-                        };
-                    }
-                    request.referrer = referrer;
-                    request.method.clone_from(&navigation.method);
-                    request.body.clone_from(&navigation.body);
-                    request.content_type.clone_from(&navigation.content_type);
-                    request.csp = gate.map(Box::new);
-                    request.referrer_policy = referrer_policy;
-                    document.navigate(embedder, request, ancestors, navigation.sandbox);
-                }
+                return self.load_network_frame_url(
+                    child,
+                    url,
+                    initiator,
+                    navigation,
+                    embedder.zip(frame_gate),
+                    required_csp,
+                );
             }
             _ => {
                 if let Some(document) = self.frames.get_mut(&child) {
                     document.load_about_blank(None, &about_blank(), None);
                 }
                 self.inherit_policy(child, initiator);
+                let origin = self.frame_origin(initiator);
+                self.apply_required_to_local(child, required_csp.as_deref(), &origin);
             }
+        }
+        true
+    }
+
+    fn load_network_frame_url(
+        &mut self,
+        child: FrameId,
+        url: &Url,
+        initiator: FrameId,
+        navigation: &FrameNavigation,
+        embedder_gate: Option<(FrameId, crate::csp::RedirectGate)>,
+        required_csp: Option<String>,
+    ) -> bool {
+        if !self.frames.contains_key(&child) {
+            return false;
+        }
+        // https://github.com/privacycg/CHIPS#computing-the-cookie-partition-key
+        let top_level_navigation = {
+            let shared = self.runtime.shared.lock();
+            shared.tree.is_alive(child) && shared.tree.top_level(child) == child
+        };
+        if top_level_navigation
+            && self.delegate_cross_site_navigation(child, initiator, url, navigation)
+        {
+            return false;
+        }
+        // https://html.spec.whatwg.org/multipage/browsers.html#concept-origin
+        let origin = self
+            .frames
+            .get(&initiator)
+            .map_or_else(|| web_origin::from_url(url), Document::dial_initiator);
+        // https://w3c.github.io/webappsec-referrer-policy/#determine-requests-referrer
+        let (referrer, referrer_policy) = self.navigation_referrer(initiator, navigation);
+        // https://w3c.github.io/webappsec-csp/#frame-ancestors-navigation-response
+        let (embedder, gate, ancestors) = if let Some((embedder, gate)) = embedder_gate {
+            (
+                Some(embedder),
+                Some(gate),
+                self.ancestor_urls(Some(embedder)),
+            )
+        } else {
+            (None, None, Vec::new())
+        };
+        // https://html.spec.whatwg.org/multipage/webappapis.html#secure-contexts
+        let creator_secure = self
+            .frames
+            .get(&initiator)
+            .map(|document| document.world().borrow().doc().policy.secure_context);
+        // https://html.spec.whatwg.org/multipage/webappapis.html#concept-settings-object-cross-origin-isolated-capability
+        let creator_isolated = self
+            .frames
+            .get(&initiator)
+            .map(|document| document.world().borrow().doc().policy.cross_origin_isolated);
+        let partition_key = self.navigation_partition_key(initiator, url, top_level_navigation);
+        let ancestor_restricts_mixed_content =
+            (!top_level_navigation).then(|| self.ancestor_restricts_mixed_content(child));
+        let mut request = crate::protocol::DialRequest::new(
+            crate::protocol::RequestPolicy::FrameLoad,
+            url,
+            &origin,
+        );
+        request.frame = Some(child);
+        request.partition_key = partition_key;
+        if top_level_navigation {
+            request.destination = net::Destination::Document {
+                user_activated: navigation.user_activated,
+            };
+        } else {
+            request.ancestor_restricts_mixed_content = ancestor_restricts_mixed_content;
+        }
+        request.referrer = referrer;
+        request.method.clone_from(&navigation.method);
+        request.body.clone_from(&navigation.body);
+        request.content_type.clone_from(&navigation.content_type);
+        request.csp = gate.map(Box::new);
+        request.referrer_policy = referrer_policy;
+        request.required_csp = required_csp;
+        if let Some(document) = self.frames.get_mut(&child) {
+            document.set_creator_secure_context(creator_secure);
+            document.set_creator_cross_origin_isolated(creator_isolated);
+            document.navigate(embedder, request, ancestors, navigation.sandbox);
         }
         true
     }
@@ -3156,9 +3321,6 @@ impl Engine {
         url: &Url,
         navigation: &FrameNavigation,
     ) -> bool {
-        if navigation.method != net::Method::GET || !navigation.body.is_empty() {
-            return false;
-        }
         let same_site = match self.frames.get(&child) {
             Some(document) => same_site(document.url(), url),
             None => net::site(url).is_none(),
@@ -3182,7 +3344,15 @@ impl Engine {
             secure_context: doc.policy.secure_context,
             user_activated,
         };
-        self.runtime.services.navigate_top_level(url, &source)
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#create-navigation-params-by-fetching — cross-site top-level POST form submissions must cross the browser process boundary just like GET navigations so the browser swaps renderers.
+        let payload = crate::protocol::NavigationPayload {
+            method: navigation.method.clone(),
+            body: navigation.body.clone(),
+            content_type: navigation.content_type.clone(),
+        };
+        self.runtime
+            .services
+            .navigate_top_level(url, &source, &payload)
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-javascript:-url
@@ -3234,7 +3404,13 @@ impl Engine {
     }
 
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#attr-iframe-srcdoc
-    fn load_frame_srcdoc(&mut self, child: FrameId, parent: FrameId, markup: &str) {
+    fn load_frame_srcdoc(
+        &mut self,
+        child: FrameId,
+        parent: FrameId,
+        markup: &str,
+        required_csp: Option<&str>,
+    ) {
         let inherited = self.frames.get(&parent).map(|document| {
             let world = document.world();
             let world = world.borrow();
@@ -3247,9 +3423,20 @@ impl Engine {
                     origin: doc.origin.clone(),
                     domain: Rc::clone(&doc.domain),
                 },
+                doc.origin.clone(),
                 doc.policy.clone(),
             )
         });
+        let inherited = inherited.map(
+            |(base, cookie_url, referrer_url, inherited, origin, policy)| {
+                let policy = Self::policy_with_required_csp(
+                    policy,
+                    required_csp.map(str::to_owned),
+                    &origin,
+                );
+                (base, cookie_url, referrer_url, inherited, policy)
+            },
+        );
         let Some(document) = self.frames.get_mut(&child) else {
             return;
         };
@@ -3285,8 +3472,14 @@ impl Engine {
         parent: FrameId,
         url: &Url,
         navigation: &FrameNavigation,
+        required_csp: Option<&str>,
     ) {
-        let policy = self.inherited_policy(parent);
+        let origin = self.frame_origin(parent);
+        let policy = Self::policy_with_required_csp(
+            self.inherited_policy(parent),
+            required_csp.map(str::to_owned),
+            &origin,
+        );
         let referrer = self.local_frame_referrer(parent, navigation, url);
         let Some((content_type, body)) = decode_data_url(url.as_str()) else {
             if let Some(document) = self.frames.get_mut(&child) {
@@ -3294,6 +3487,7 @@ impl Engine {
                 document.set_document_referrer(referrer);
             }
             self.inherit_policy(child, parent);
+            self.apply_required_to_local(child, required_csp, &origin);
             return;
         };
         if let Some(document) = self.frames.get_mut(&child) {
@@ -3312,6 +3506,7 @@ impl Engine {
         parent: FrameId,
         url: &Url,
         navigation: &FrameNavigation,
+        required_csp: Option<String>,
     ) {
         let mut key = url.clone();
         key.set_fragment(None);
@@ -3326,7 +3521,12 @@ impl Engine {
         let Some((contents, content_type, origin)) = loaded else {
             return;
         };
-        let policy = self.inherited_policy(parent);
+        let policy_origin = origin.clone();
+        let policy = Self::policy_with_required_csp(
+            self.inherited_policy(parent),
+            required_csp,
+            &policy_origin,
+        );
         let referrer = self.local_frame_referrer(parent, navigation, url);
         if let Some(document) = self.frames.get_mut(&child) {
             // https://html.spec.whatwg.org/multipage/browsers.html#determining-navigation-params-policy-container
@@ -6793,6 +6993,7 @@ mod messaging_tests {
                     id: service_workers::ClientId::new("live-client"),
                     url: scope.to_owned(),
                 },
+                ports: Vec::new(),
             },
             None,
         );

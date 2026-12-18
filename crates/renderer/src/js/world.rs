@@ -1230,6 +1230,8 @@ pub(crate) struct World {
     window_object: Option<Persistent<Object<'static>>>,
     standalone_targets: HashMap<u64, Persistent<Object<'static>>>,
     standalone_listeners: HashMap<u64, Vec<Rc<Listener>>>,
+    // https://html.spec.whatwg.org/multipage/webappapis.html#activate-an-event-handler
+    standalone_managed_handlers: HashSet<(u64, String)>,
     next_standalone_target: u64,
     // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-set
     proxy_replay: ProxyReplay,
@@ -1470,6 +1472,12 @@ pub(crate) struct ScriptFetchOptions {
 }
 
 #[derive(Default)]
+pub(crate) struct PendingStylesheet {
+    pub(crate) count: usize,
+    pub(crate) blocks: bool,
+}
+
+#[derive(Default)]
 pub(crate) struct DocumentState {
     pub(crate) applied_csp_metas: HashSet<NodeId>,
     // https://w3c.github.io/webappsec-csp/#is-base-allowed-for-document
@@ -1478,8 +1486,16 @@ pub(crate) struct DocumentState {
     pub(crate) base_href_seen: HashMap<NodeId, Option<String>>,
     base_results: HashMap<NodeId, Option<Url>>,
     frame_navigations: Vec<FrameNavigation>,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+    pub(crate) unload_counter: u32,
     // https://html.spec.whatwg.org/multipage/scripting.html#parser-inserted
     pub(crate) parser_inserted: HashSet<NodeId>,
+    // https://html.spec.whatwg.org/multipage/semantics.html#has-a-style-sheet-that-is-blocking-scripts
+    pub(crate) pending_stylesheets: HashMap<(String, Option<NodeId>), PendingStylesheet>,
+    // https://html.spec.whatwg.org/multipage/semantics.html#has-a-style-sheet-that-is-blocking-scripts
+    pub(crate) parser_stylesheet_urls: HashSet<String>,
+    // https://html.spec.whatwg.org/multipage/semantics.html#has-a-style-sheet-that-is-blocking-scripts
+    pub(crate) settled_stylesheets: HashSet<(String, NodeId)>,
     // https://html.spec.whatwg.org/multipage/scripting.html#script-force-async
     pub(crate) script_force_async_cleared: HashSet<NodeId>,
     // https://encoding.spec.whatwg.org/#dom-textdecoder-decode
@@ -1533,7 +1549,7 @@ pub(crate) struct DocumentState {
     // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream — keyed by document so `document.open()` on an inert document cannot disturb the main parser.
     pub(crate) html_parsers: HashMap<u32, crate::html_parse::HtmlParser>,
     // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element — a script the tokenizer paused on before the realm existed or before document_start scripts ran.
-    pub(crate) pending_parser_script: Option<(u32, BlitzNodeId)>,
+    pub(crate) pending_parser_script: Option<(u32, BlitzNodeId, bool)>,
     // https://html.spec.whatwg.org/multipage/parsing.html#script-nesting-level
     pub(crate) script_nesting_level: usize,
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#throw-on-dynamic-markup-insertion-counter
@@ -1607,7 +1623,11 @@ impl DocumentState {
         self.base_href_seen.clear();
         self.base_results.clear();
         self.frame_navigations.clear();
+        self.unload_counter = 0;
         self.parser_inserted.clear();
+        self.pending_stylesheets.clear();
+        self.parser_stylesheet_urls.clear();
+        self.settled_stylesheets.clear();
         self.script_force_async_cleared.clear();
         self.decoders.clear();
         self.current_script = None;
@@ -1769,6 +1789,7 @@ macro_rules! build_world {
             window_object: None,
             standalone_targets: HashMap::new(),
             standalone_listeners: HashMap::new(),
+            standalone_managed_handlers: HashSet::new(),
             next_standalone_target: 0,
             proxy_replay: $proxy_replay,
             caches: RealmCaches::default(),
@@ -1901,6 +1922,11 @@ impl World {
 
     pub(crate) fn doc_mut(&self) -> RefMut<'_, DocumentData> {
         self.doc.borrow_mut()
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+    pub(crate) fn is_unloading(&self) -> bool {
+        self.doc.borrow().state.unload_counter > 0
     }
 
     pub(crate) fn win(&self) -> Ref<'_, WindowData> {
@@ -2085,6 +2111,15 @@ impl World {
             doc.document = Some(id);
             doc.owned.insert(id);
             doc.state.reset();
+        }
+        let container = self.runtime.shared.lock().tree.container(self.frame());
+        if let Some(container) = container
+            && let Some(root) = self.main_document_root()
+        {
+            self.runtime
+                .registry
+                .borrow_mut()
+                .set_frame_document(container, root);
         }
         self.caches.clear();
         self.clear_outbox();
@@ -3390,6 +3425,26 @@ impl World {
             NavigationTarget::Container(container) => self.frame_for_container(*container),
             NavigationTarget::Target(_) => None,
         };
+        let destination = target.or_else(|| match &navigation.target {
+            NavigationTarget::Target(name) => self
+                .runtime
+                .shared
+                .lock()
+                .tree
+                .choose_navigable(name, self.frame()),
+            NavigationTarget::Frame(_) | NavigationTarget::Container(_) => None,
+        });
+        if let Some(frame) = destination {
+            let unloading = if frame == self.frame() {
+                self.is_unloading()
+            } else {
+                self.frame_world(frame)
+                    .is_some_and(|world| world.borrow().is_unloading())
+            };
+            if unloading {
+                return;
+            }
+        }
         if let Some(frame) = target
             && frame != self.frame()
             && let Some(world) = self.frame_world(frame)
@@ -3971,6 +4026,17 @@ impl World {
         self.standalone_targets.get(&id).cloned()
     }
 
+    // https://html.spec.whatwg.org/multipage/webappapis.html#activate-an-event-handler
+    pub(crate) fn mark_managed_handler(&mut self, id: u64, typ: String) {
+        self.standalone_managed_handlers.insert((id, typ));
+    }
+
+    pub(crate) fn is_managed_handler(&self, id: u64, typ: &str) -> bool {
+        self.standalone_managed_handlers
+            .iter()
+            .any(|(target, name)| *target == id && name == typ)
+    }
+
     pub(crate) fn set_window(&mut self, window: Persistent<Object<'static>>) {
         self.window_object = Some(window);
     }
@@ -4034,6 +4100,7 @@ impl World {
         self.window_object = None;
         self.standalone_targets.clear();
         self.standalone_listeners.clear();
+        self.standalone_managed_handlers.clear();
         self.next_standalone_target = 0;
         self.isolated_wrappers.borrow_mut().clear();
         self.caches.clear();
