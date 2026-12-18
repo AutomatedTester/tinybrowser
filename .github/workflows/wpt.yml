@@ -272,7 +272,7 @@ jobs:
             --sha "$GITHUB_SHA" \
             --wpt-revision "${{ steps.wpt.outputs.rev }}" \
             --jobs 1 \
-            --workers 3 \
+            --workers 2 \
             --shards "$(( WPT_HARNESS_CHUNKS * WPT_SHARDS_PER_CHUNK ))" \
             --shard "$first-$last" \
             --report "$REPORT" 2>&1 | tee "$RAW"
