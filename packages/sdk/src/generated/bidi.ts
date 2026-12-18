@@ -100,7 +100,7 @@ export const BidiBrowsingContextActivateParameters = Schema.Struct({ "context": 
 
 export type BidiBrowsingContextImageFormat = { readonly "type": string, readonly "quality"?: number }
 
-export const BidiBrowsingContextImageFormat = Schema.Struct({ "type": Schema.String, "quality": Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 1, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between 0 and 1" }))) }).annotate({ "identifier": "BidiBrowsingContextImageFormat", "title": "BidiBrowsingContextImageFormat" })
+export const BidiBrowsingContextImageFormat = Schema.Struct({ "type": Schema.String, "quality": Schema.optionalKey(Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 1, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between 0 and 1" }))) }).annotate({ "identifier": "BidiBrowsingContextImageFormat", "title": "BidiBrowsingContextImageFormat" })
 
 export type BidiBrowsingContextBoxClipRectangle = { readonly "type": "box", readonly "x": number, readonly "y": number, readonly "width": number, readonly "height": number }
 
@@ -252,7 +252,7 @@ export const BidiEmulationSetForcedColorsModeThemeOverrideParameters = Schema.St
 
 export type BidiEmulationGeolocationCoordinates = { readonly "latitude": number, readonly "longitude": number, readonly "accuracy"?: number, readonly "altitude"?: number | null, readonly "altitudeAccuracy"?: number | null, readonly "heading"?: number | null, readonly "speed"?: number | null }
 
-export const BidiEmulationGeolocationCoordinates = Schema.Struct({ "latitude": Schema.Int.check(Schema.isBetween({ minimum: -90, maximum: 90, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between -90 and 90" })), "longitude": Schema.Int.check(Schema.isBetween({ minimum: -180, maximum: 180, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between -180 and 180" })), "accuracy": Schema.optionalKey(Schema.Number.check(Schema.isGreaterThanOrEqualTo(0).annotate({ "expected": "a value greater than or equal to 0" }))), "altitude": Schema.optionalKey(Schema.Union([Schema.Number, Schema.Null])), "altitudeAccuracy": Schema.optionalKey(Schema.Union([Schema.Number.check(Schema.isGreaterThanOrEqualTo(0).annotate({ "expected": "a value greater than or equal to 0" })), Schema.Null])), "heading": Schema.optionalKey(Schema.Union([Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 360, exclusiveMinimum: true, exclusiveMaximum: true }).annotate({ "expected": "a value between 0 (excluded) and 360 (excluded)" })), Schema.Null])), "speed": Schema.optionalKey(Schema.Union([Schema.Number.check(Schema.isGreaterThanOrEqualTo(0).annotate({ "expected": "a value greater than or equal to 0" })), Schema.Null])) }).annotate({ "identifier": "BidiEmulationGeolocationCoordinates", "title": "BidiEmulationGeolocationCoordinates" })
+export const BidiEmulationGeolocationCoordinates = Schema.Struct({ "latitude": Schema.Number.check(Schema.isBetween({ minimum: -90, maximum: 90, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between -90 and 90" })), "longitude": Schema.Number.check(Schema.isBetween({ minimum: -180, maximum: 180, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between -180 and 180" })), "accuracy": Schema.optionalKey(Schema.Number.check(Schema.isGreaterThanOrEqualTo(0).annotate({ "expected": "a value greater than or equal to 0" }))), "altitude": Schema.optionalKey(Schema.Union([Schema.Number, Schema.Null])), "altitudeAccuracy": Schema.optionalKey(Schema.Union([Schema.Number.check(Schema.isGreaterThanOrEqualTo(0).annotate({ "expected": "a value greater than or equal to 0" })), Schema.Null])), "heading": Schema.optionalKey(Schema.Union([Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 360, exclusiveMinimum: undefined, exclusiveMaximum: true }).annotate({ "expected": "a value between 0 and 360 (excluded)" })), Schema.Null])), "speed": Schema.optionalKey(Schema.Union([Schema.Number.check(Schema.isGreaterThanOrEqualTo(0).annotate({ "expected": "a value greater than or equal to 0" })), Schema.Null])) }).annotate({ "identifier": "BidiEmulationGeolocationCoordinates", "title": "BidiEmulationGeolocationCoordinates" })
 
 export type BidiEmulationGeolocationPositionError = { readonly "type": "positionUnavailable" }
 
@@ -380,7 +380,7 @@ export const BidiInputPointerParameters = Schema.Struct({ "pointerType": Schema.
 
 export type BidiInputPointerDownAction = { readonly "type": "pointerDown", readonly "button": BidiJsUint, readonly "width"?: BidiJsUint, readonly "height"?: BidiJsUint, readonly "pressure"?: number, readonly "tangentialPressure"?: number, readonly "twist"?: number, readonly "altitudeAngle"?: number, readonly "azimuthAngle"?: number }
 
-export const BidiInputPointerDownAction = Schema.Struct({ "type": Schema.Literal("pointerDown"), "button": Schema.suspend((): Schema.Codec<BidiJsUint> => BidiJsUint), "width": Schema.optionalKey(Schema.suspend((): Schema.Codec<BidiJsUint> => BidiJsUint)), "height": Schema.optionalKey(Schema.suspend((): Schema.Codec<BidiJsUint> => BidiJsUint)), "pressure": Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 1, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between 0 and 1" }))), "tangentialPressure": Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: -1, maximum: 1, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between -1 and 1" }))), "twist": Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 359, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between 0 and 359" }))), "altitudeAngle": Schema.optionalKey(Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 1.5707963267948966, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between 0 and 1.5707963267948966" }))), "azimuthAngle": Schema.optionalKey(Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 6.283185307179586, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between 0 and 6.283185307179586" }))) }).annotate({ "identifier": "BidiInputPointerDownAction", "title": "BidiInputPointerDownAction" })
+export const BidiInputPointerDownAction = Schema.Struct({ "type": Schema.Literal("pointerDown"), "button": Schema.suspend((): Schema.Codec<BidiJsUint> => BidiJsUint), "width": Schema.optionalKey(Schema.suspend((): Schema.Codec<BidiJsUint> => BidiJsUint)), "height": Schema.optionalKey(Schema.suspend((): Schema.Codec<BidiJsUint> => BidiJsUint)), "pressure": Schema.optionalKey(Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 1, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between 0 and 1" }))), "tangentialPressure": Schema.optionalKey(Schema.Number.check(Schema.isBetween({ minimum: -1, maximum: 1, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between -1 and 1" }))), "twist": Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 359, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between 0 and 359" }))), "altitudeAngle": Schema.optionalKey(Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 1.5707963267948966, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between 0 and 1.5707963267948966" }))), "azimuthAngle": Schema.optionalKey(Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 6.283185307179586, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between 0 and 6.283185307179586" }))) }).annotate({ "identifier": "BidiInputPointerDownAction", "title": "BidiInputPointerDownAction" })
 
 export type BidiInputPointerUpAction = { readonly "type": "pointerUp", readonly "button": BidiJsUint }
 
@@ -396,7 +396,7 @@ export const BidiInputOrigin = Schema.Union([Schema.Literal("viewport"), Schema.
 
 export type BidiInputPointerMoveAction = { readonly "type": "pointerMove", readonly "x": number, readonly "y": number, readonly "duration"?: BidiJsUint, readonly "origin"?: BidiInputOrigin, readonly "width"?: BidiJsUint, readonly "height"?: BidiJsUint, readonly "pressure"?: number, readonly "tangentialPressure"?: number, readonly "twist"?: number, readonly "altitudeAngle"?: number, readonly "azimuthAngle"?: number }
 
-export const BidiInputPointerMoveAction = Schema.Struct({ "type": Schema.Literal("pointerMove"), "x": Schema.Number, "y": Schema.Number, "duration": Schema.optionalKey(Schema.suspend((): Schema.Codec<BidiJsUint> => BidiJsUint)), "origin": Schema.optionalKey(Schema.suspend((): Schema.Codec<BidiInputOrigin> => BidiInputOrigin)), "width": Schema.optionalKey(Schema.suspend((): Schema.Codec<BidiJsUint> => BidiJsUint)), "height": Schema.optionalKey(Schema.suspend((): Schema.Codec<BidiJsUint> => BidiJsUint)), "pressure": Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 1, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between 0 and 1" }))), "tangentialPressure": Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: -1, maximum: 1, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between -1 and 1" }))), "twist": Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 359, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between 0 and 359" }))), "altitudeAngle": Schema.optionalKey(Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 1.5707963267948966, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between 0 and 1.5707963267948966" }))), "azimuthAngle": Schema.optionalKey(Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 6.283185307179586, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between 0 and 6.283185307179586" }))) }).annotate({ "identifier": "BidiInputPointerMoveAction", "title": "BidiInputPointerMoveAction" })
+export const BidiInputPointerMoveAction = Schema.Struct({ "type": Schema.Literal("pointerMove"), "x": Schema.Number, "y": Schema.Number, "duration": Schema.optionalKey(Schema.suspend((): Schema.Codec<BidiJsUint> => BidiJsUint)), "origin": Schema.optionalKey(Schema.suspend((): Schema.Codec<BidiInputOrigin> => BidiInputOrigin)), "width": Schema.optionalKey(Schema.suspend((): Schema.Codec<BidiJsUint> => BidiJsUint)), "height": Schema.optionalKey(Schema.suspend((): Schema.Codec<BidiJsUint> => BidiJsUint)), "pressure": Schema.optionalKey(Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 1, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between 0 and 1" }))), "tangentialPressure": Schema.optionalKey(Schema.Number.check(Schema.isBetween({ minimum: -1, maximum: 1, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between -1 and 1" }))), "twist": Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 359, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between 0 and 359" }))), "altitudeAngle": Schema.optionalKey(Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 1.5707963267948966, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between 0 and 1.5707963267948966" }))), "azimuthAngle": Schema.optionalKey(Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 6.283185307179586, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between 0 and 6.283185307179586" }))) }).annotate({ "identifier": "BidiInputPointerMoveAction", "title": "BidiInputPointerMoveAction" })
 
 export type BidiInputPointerSourceAction = BidiInputPauseAction | BidiInputPointerDownAction | BidiInputPointerUpAction | BidiInputPointerMoveAction
 
@@ -1598,9 +1598,9 @@ export type BidiScriptInternalId = string
 
 export const BidiScriptInternalId = Schema.String.annotate({ "identifier": "BidiScriptInternalId", "title": "BidiScriptInternalId" })
 
-export type BidiScriptNodeProperties = { readonly "nodeType": BidiJsUint, readonly "childNodeCount": BidiJsUint, readonly "attributes"?: { readonly [x: string]: string }, readonly "children"?: globalThis.ReadonlyArray<BidiScriptNodeRemoteValue>, readonly "localName"?: string, readonly "mode"?: "open" | "closed", readonly "namespaceURI"?: string, readonly "nodeValue"?: string, readonly "shadowRoot"?: BidiScriptNodeRemoteValue | null }
+export type BidiScriptNodeProperties = { readonly "nodeType": BidiJsUint, readonly "childNodeCount": BidiJsUint, readonly "attributes"?: { readonly [x: string]: string }, readonly "children"?: globalThis.ReadonlyArray<BidiScriptNodeRemoteValue>, readonly "localName"?: string, readonly "mode"?: "open" | "closed", readonly "namespaceURI"?: string | null, readonly "nodeValue"?: string, readonly "shadowRoot"?: BidiScriptNodeRemoteValue | null }
 
-export const BidiScriptNodeProperties = Schema.Struct({ "nodeType": Schema.suspend((): Schema.Codec<BidiJsUint> => BidiJsUint), "childNodeCount": Schema.suspend((): Schema.Codec<BidiJsUint> => BidiJsUint), "attributes": Schema.optionalKey(Schema.Record(Schema.String, Schema.String)), "children": Schema.optionalKey(Schema.Array(Schema.suspend((): Schema.Codec<BidiScriptNodeRemoteValue> => BidiScriptNodeRemoteValue))), "localName": Schema.optionalKey(Schema.String), "mode": Schema.optionalKey(Schema.Literals(["open", "closed"])), "namespaceURI": Schema.optionalKey(Schema.String), "nodeValue": Schema.optionalKey(Schema.String), "shadowRoot": Schema.optionalKey(Schema.Union([Schema.suspend((): Schema.Codec<BidiScriptNodeRemoteValue> => BidiScriptNodeRemoteValue), Schema.Null])) }).annotate({ "identifier": "BidiScriptNodeProperties", "title": "BidiScriptNodeProperties" })
+export const BidiScriptNodeProperties = Schema.Struct({ "nodeType": Schema.suspend((): Schema.Codec<BidiJsUint> => BidiJsUint), "childNodeCount": Schema.suspend((): Schema.Codec<BidiJsUint> => BidiJsUint), "attributes": Schema.optionalKey(Schema.Record(Schema.String, Schema.String)), "children": Schema.optionalKey(Schema.Array(Schema.suspend((): Schema.Codec<BidiScriptNodeRemoteValue> => BidiScriptNodeRemoteValue))), "localName": Schema.optionalKey(Schema.String), "mode": Schema.optionalKey(Schema.Literals(["open", "closed"])), "namespaceURI": Schema.optionalKey(Schema.Union([Schema.String, Schema.Null])), "nodeValue": Schema.optionalKey(Schema.String), "shadowRoot": Schema.optionalKey(Schema.Union([Schema.suspend((): Schema.Codec<BidiScriptNodeRemoteValue> => BidiScriptNodeRemoteValue), Schema.Null])) }).annotate({ "identifier": "BidiScriptNodeProperties", "title": "BidiScriptNodeProperties" })
 
 export type BidiScriptNodeRemoteValue = { readonly "type": "node", readonly "sharedId"?: BidiScriptSharedId, readonly "handle"?: BidiScriptHandle, readonly "internalId"?: BidiScriptInternalId, readonly "value"?: BidiScriptNodeProperties }
 
@@ -2476,7 +2476,33 @@ export const BidiLogBaseLogEntry = Schema.Struct({ "level": Schema.suspend((): S
 
 export type BidiInputPointerCommonProperties = { readonly "width"?: BidiJsUint, readonly "height"?: BidiJsUint, readonly "pressure"?: number, readonly "tangentialPressure"?: number, readonly "twist"?: number, readonly "altitudeAngle"?: number, readonly "azimuthAngle"?: number }
 
-export const BidiInputPointerCommonProperties = Schema.Struct({ "width": Schema.optionalKey(Schema.suspend((): Schema.Codec<BidiJsUint> => BidiJsUint)), "height": Schema.optionalKey(Schema.suspend((): Schema.Codec<BidiJsUint> => BidiJsUint)), "pressure": Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 1, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between 0 and 1" }))), "tangentialPressure": Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: -1, maximum: 1, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between -1 and 1" }))), "twist": Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 359, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between 0 and 359" }))), "altitudeAngle": Schema.optionalKey(Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 1.5707963267948966, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between 0 and 1.5707963267948966" }))), "azimuthAngle": Schema.optionalKey(Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 6.283185307179586, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between 0 and 6.283185307179586" }))) }).annotate({ "identifier": "BidiInputPointerCommonProperties", "title": "BidiInputPointerCommonProperties" })
+export const BidiInputPointerCommonProperties = Schema.Struct({ "width": Schema.optionalKey(Schema.suspend((): Schema.Codec<BidiJsUint> => BidiJsUint)), "height": Schema.optionalKey(Schema.suspend((): Schema.Codec<BidiJsUint> => BidiJsUint)), "pressure": Schema.optionalKey(Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 1, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between 0 and 1" }))), "tangentialPressure": Schema.optionalKey(Schema.Number.check(Schema.isBetween({ minimum: -1, maximum: 1, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between -1 and 1" }))), "twist": Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 359, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between 0 and 359" }))), "altitudeAngle": Schema.optionalKey(Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 1.5707963267948966, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between 0 and 1.5707963267948966" }))), "azimuthAngle": Schema.optionalKey(Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 6.283185307179586, exclusiveMinimum: undefined, exclusiveMaximum: undefined }).annotate({ "expected": "a value between 0 and 6.283185307179586" }))) }).annotate({ "identifier": "BidiInputPointerCommonProperties", "title": "BidiInputPointerCommonProperties" })
+
+export type BidiPermissionsPermissionDescriptor = { readonly "name": string }
+
+export const BidiPermissionsPermissionDescriptor = Schema.Struct({ "name": Schema.String }).annotate({ "identifier": "BidiPermissionsPermissionDescriptor", "title": "BidiPermissionsPermissionDescriptor" })
+
+export type BidiPermissionsPermissionState = "granted" | "denied" | "prompt"
+
+export const BidiPermissionsPermissionState = Schema.Literals(["granted", "denied", "prompt"]).annotate({ "identifier": "BidiPermissionsPermissionState", "title": "BidiPermissionsPermissionState" })
+
+export type BidiPermissionsSetPermissionParameters = { readonly "descriptor": BidiPermissionsPermissionDescriptor, readonly "state": BidiPermissionsPermissionState, readonly "origin": string, readonly "embeddedOrigin"?: string, readonly "userContext"?: string }
+
+export const BidiPermissionsSetPermissionParameters = Schema.Struct({ "descriptor": Schema.suspend((): Schema.Codec<BidiPermissionsPermissionDescriptor> => BidiPermissionsPermissionDescriptor), "state": Schema.suspend((): Schema.Codec<BidiPermissionsPermissionState> => BidiPermissionsPermissionState), "origin": Schema.String, "embeddedOrigin": Schema.optionalKey(Schema.String), "userContext": Schema.optionalKey(Schema.String) }).annotate({ "identifier": "BidiPermissionsSetPermissionParameters", "title": "BidiPermissionsSetPermissionParameters" })
+
+/**
+ * permissions.setPermission
+ */
+export type BidiPermissionsSetPermission = { readonly "method": "permissions.setPermission", readonly "params": BidiPermissionsSetPermissionParameters }
+
+/**
+ * permissions.setPermission
+ */
+export const BidiPermissionsSetPermission = Schema.Struct({ "method": Schema.Literal("permissions.setPermission"), "params": Schema.suspend((): Schema.Codec<BidiPermissionsSetPermissionParameters> => BidiPermissionsSetPermissionParameters) }).annotate({ "identifier": "BidiPermissionsSetPermission", "title": "BidiPermissionsSetPermission" })
+
+export type BidiPermissionsCommand = BidiPermissionsSetPermission
+
+export const BidiPermissionsCommand = Schema.suspend((): Schema.Codec<BidiPermissionsSetPermission> => BidiPermissionsSetPermission).annotate({ "identifier": "BidiPermissionsCommand", "title": "BidiPermissionsCommand" })
 
 export type BidiTinyBrowserWebExtensionExtensionPath = { readonly "type": "path", readonly "path": string }
 
@@ -2946,6 +2972,10 @@ export interface BidiWebExtensionClient {
   uninstall(params: BidiWebExtensionUninstallParameters): Effect.Effect<BidiWebExtensionUninstallResult, BidiError>
 }
 
+export interface BidiPermissionsClient {
+  setPermission(params: BidiPermissionsSetPermissionParameters): Effect.Effect<BidiEmptyResult, BidiError>
+}
+
 export interface BidiTinyBrowserWebExtensionClient {
   install(params: BidiTinyBrowserWebExtensionInstallParameters): Effect.Effect<BidiTinyBrowserWebExtensionInstallResult, BidiError>
 
@@ -2974,6 +3004,7 @@ export interface BidiInterface {
   readonly session: BidiSessionClient
   readonly storage: BidiStorageClient
   readonly webExtension: BidiWebExtensionClient
+  readonly permissions: BidiPermissionsClient
   readonly "tinybrowser:webExtension": BidiTinyBrowserWebExtensionClient
   readonly "tinybrowser:extensionTest": BidiTinyBrowserExtensionTestClient
   events<Name extends BidiEventName>(name: Name): Stream.Stream<BidiEventMap[Name], BidiError>
@@ -3433,6 +3464,17 @@ const makeBidiWebExtensionClient = (
   }),
 })
 
+const makeBidiPermissionsClient = (
+  runtime: BidiRuntimeService,
+): BidiPermissionsClient => ({
+  setPermission: Effect.fnUntraced(function*(params: BidiPermissionsSetPermissionParameters) {
+    return yield* Effect.flatMap(
+      runtime.call("permissions.setPermission", params, undefined),
+      decodeBidiResult(BidiEmptyResult, "permissions.setPermission"),
+    )
+  }),
+})
+
 const makeBidiTinyBrowserWebExtensionClient = (
   runtime: BidiRuntimeService,
 ): BidiTinyBrowserWebExtensionClient => ({
@@ -3495,6 +3537,7 @@ export const makeBidiClient = (runtime: BidiRuntimeService): BidiInterface => ({
   session: makeBidiSessionClient(runtime),
   storage: makeBidiStorageClient(runtime),
   webExtension: makeBidiWebExtensionClient(runtime),
+  permissions: makeBidiPermissionsClient(runtime),
   "tinybrowser:webExtension": makeBidiTinyBrowserWebExtensionClient(runtime),
   "tinybrowser:extensionTest": makeBidiTinyBrowserExtensionTestClient(runtime),
   events: <Name extends BidiEventName>(name: Name) =>

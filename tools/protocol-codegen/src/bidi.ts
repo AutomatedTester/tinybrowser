@@ -12,8 +12,17 @@ const VENDOR_DIR = join(PACKAGE_DIR, "vendor/webdriver-bidi")
 
 const SPEC_ROOT_COMMANDS = "CommandData"
 const SPEC_ROOT_EVENTS = "EventData"
+const PERMISSIONS_ROOT_COMMANDS = "PermissionsCommand"
 const VENDOR_ROOT_COMMANDS = "tinybrowser.CommandData"
+
+// https://w3c.github.io/permissions/#webdriver-bidi-command-permissions-setPermission — the result type is given in prose
+const PROSE_RESULTS: ReadonlyMap<string, string> = new Map([["permissions.setPermission", "EmptyResult"]])
 const VENDOR_ROOT_EVENTS = "tinybrowser.EventData"
+
+// https://w3c.github.io/webdriver-bidi/#serialize-as-a-remote-value — the prose sets namespaceURI to Get(value, "namespaceURI"), which is null for a node without a namespace, while the CDDL says text; Chromium, Firefox and WPT script/evaluate/result_node.py send null
+const PROSE_NULLABLE_FIELDS: ReadonlyArray<{ readonly definition: string; readonly field: string }> = [
+  { definition: "script.NodeProperties", field: "namespaceURI" },
+]
 
 const NATIVE_TYPES: Readonly<Record<NativeName, Schema.Top>> = {
   any: Schema.Unknown,
@@ -70,14 +79,33 @@ type StructField = Field | Rest
 
 function readDefinitions(): ReadonlyArray<CddlDefinition> {
   const spec = parseCddlFile(join(VENDOR_DIR, "all.cddl"))
+  const permissions = parseCddlFile(join(VENDOR_DIR, "permissions.cddl"))
   const vendor = parseCddlFile(join(VENDOR_DIR, "tinybrowser.cddl"))
-  const definitions = [...spec, ...vendor]
+  const definitions = [...spec, ...permissions, ...vendor].map(withProseNullableFields)
   const seen = new Set<string>()
   for (const definition of definitions) {
     if (seen.has(definition.name)) throw new Error(`duplicate CDDL definition ${definition.name}`)
     seen.add(definition.name)
   }
   return definitions
+}
+
+function withProseNullableFields(definition: CddlDefinition): CddlDefinition {
+  const fields = PROSE_NULLABLE_FIELDS.flatMap((entry) => (entry.definition === definition.name ? [entry.field] : []))
+  if (fields.length === 0) return definition
+  const type = definition.type
+  if (type.kind !== "group") throw new Error(`${definition.name} is not a map, so its fields cannot be made nullable`)
+  const pending = new Set(fields)
+  const variants = type.variants.map((variant) => ({
+    ...variant,
+    entries: variant.entries.map((entry) => {
+      if (entry.kind !== "field" || !pending.has(entry.name)) return entry
+      pending.delete(entry.name)
+      return { ...entry, type: { kind: "choice" as const, options: [entry.type, { kind: "literal" as const, value: null }] } }
+    }),
+  }))
+  if (pending.size > 0) throw new Error(`${definition.name} has no field ${[...pending].join(", ")} to make nullable`)
+  return { ...definition, type: { ...type, variants } }
 }
 
 function segmentName(segment: string): string {
@@ -204,6 +232,7 @@ export function loadBidiProtocol(): BidiProtocol {
   const names = allocateNames(definitions)
   const commandDefinitions = [
     ...collectMethods(SPEC_ROOT_COMMANDS, byName),
+    ...collectMethods(PERMISSIONS_ROOT_COMMANDS, byName),
     ...collectMethods(VENDOR_ROOT_COMMANDS, byName),
   ]
   const eventDefinitions = [
@@ -221,7 +250,7 @@ export function loadBidiProtocol(): BidiProtocol {
       module: method.slice(0, separator),
       name: commandName,
       params: paramsReference(fieldType(definitionBody, "params")),
-      result: `${definition}Result`,
+      result: PROSE_RESULTS.get(method) ?? `${definition}Result`,
     }
   })
   for (const command of commands) {
@@ -287,7 +316,7 @@ class SchemaBuilder {
       case "native":
         return NATIVE_TYPES[type.name]
       case "range":
-        return this.range(type.minimum, type.maximum, type.inclusive)
+        return this.range(type.minimum, type.maximum, type.inclusive, type.float)
       case "bounded":
         return this.bounded(type.base, type.minimum, type.maximum)
       case "group":
@@ -303,21 +332,20 @@ class SchemaBuilder {
     if (type.kind === "native" && (type.name === "int" || type.name === "uint")) {
       return Schema.Number.check(Schema.isInt())
     }
-    if (type.kind === "range" && Number.isInteger(type.minimum) && Number.isInteger(type.maximum)) {
+    if (type.kind === "range" && !type.float) {
       return Schema.Number.check(Schema.isInt())
     }
     return Schema.Number
   }
 
-  range(minimum: number, maximum: number, inclusive: boolean): Schema.Top {
-    const base = Number.isInteger(minimum) && Number.isInteger(maximum)
-      ? Schema.Number.check(Schema.isInt())
-      : Schema.Number
+  // https://www.rfc-editor.org/rfc/rfc8610#section-2.2.2.1 — `..` includes both bounds, `...` excludes only the upper one
+  range(minimum: number, maximum: number, inclusive: boolean, float: boolean): Schema.Top {
+    const base = float ? Schema.Number : Schema.Number.check(Schema.isInt())
     return base.check(
       Schema.isBetween({
         minimum,
         maximum,
-        ...(inclusive ? {} : { exclusiveMinimum: true, exclusiveMaximum: true }),
+        ...(inclusive ? {} : { exclusiveMaximum: true }),
       }),
     )
   }
