@@ -1199,6 +1199,7 @@ impl Session {
                 | Command::SetIdentity { .. }
                 | Command::SetTimeZone { .. }
                 | Command::SetEmulation { .. }
+                | Command::SetPageState { .. }
                 | Command::ContentSize { .. }
                 | Command::WaitForJs { .. }
                 | Command::CancelWait { .. }
@@ -1565,6 +1566,7 @@ fn handle_command(engine: &mut Engine, id: u64, command: Command) -> Handled {
         Command::SetIdentity { identity } => applied(|| engine.set_identity(*identity)),
         Command::SetTimeZone { time_zone } => applied(|| engine.set_time_zone(time_zone)),
         Command::SetEmulation { emulation } => applied(|| engine.set_emulation(*emulation)),
+        Command::SetPageState { state } => applied(|| engine.set_page_state(state)),
         Command::ContentSize { frame } => {
             Handled::Reply(Reply::ContentSize(engine.content_size(frame)))
         }

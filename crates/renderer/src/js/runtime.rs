@@ -163,6 +163,8 @@ pub(crate) struct FrameRuntime {
     pub(crate) engine_id: u64,
     // https://w3c.github.io/webdriver-bidi/#module-emulation
     pub(crate) emulation: Rc<RefCell<crate::protocol::Emulation>>,
+    // https://html.spec.whatwg.org/multipage/interaction.html#system-visibility-state
+    pub(crate) page_state: Rc<RefCell<crate::protocol::PageState>>,
     pub(crate) js_runtime: JsRuntimeHandle,
     pub(crate) documents: Rc<RefCell<DocumentStore>>,
     pub(crate) registry: Rc<RefCell<RealmRegistry>>,

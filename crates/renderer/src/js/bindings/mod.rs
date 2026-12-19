@@ -2441,6 +2441,7 @@ mod realm_tests {
             common,
             engine_id: 0,
             emulation: Rc::default(),
+            page_state: Rc::default(),
             js_runtime: js_runtime.handle(),
             documents: Rc::clone(documents),
             registry: Rc::clone(registry),

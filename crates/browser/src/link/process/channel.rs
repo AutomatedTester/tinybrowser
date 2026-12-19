@@ -409,6 +409,10 @@ mod tests {
                 popup_sandbox: renderer::SandboxFlags::parse(Some("allow-scripts allow-popups")),
                 secure_context: Some(false),
                 time_zone: renderer::TimeZone::parse("Asia/Jakarta").ok(),
+                page: renderer::PageState {
+                    hidden: true,
+                    unfocused: true,
+                },
                 emulation: renderer::Emulation {
                     scripting_disabled: true,
                     geolocation: None,

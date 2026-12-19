@@ -8,7 +8,7 @@ use bidi_protocol::browser::{ClientWindow, UserContext};
 use bidi_protocol::browsing_context::{
     ActivateParameters, CaptureScreenshotParameters, CaptureScreenshotParametersOrigin,
     CaptureScreenshotResult, ClipRectangle, CloseParameters, CreateParameters, CreateResult,
-    GetTreeParameters, GetTreeResult, HandleUserPromptParameters, ImageFormat, Info,
+    CreateType, GetTreeParameters, GetTreeResult, HandleUserPromptParameters, ImageFormat, Info,
     LocateNodesParameters, LocateNodesResult, Locator, NavigateParameters, NavigateResult,
     Navigation, ReloadParameters, SetBypassCspParameters, SetBypassCspParametersBypass,
     SetViewportParameters, TraverseHistoryParameters,
@@ -139,9 +139,14 @@ pub(crate) async fn create(
         .map_err(|err| BidiError::unknown_error(err.to_string()))?;
     let _ = tab.load_html("<!doctype html><title></title>").await;
     state.attach_tab(tab.id(), crate::bidi::TabAttach::Created);
-    if !background {
-        crate::lock(&state.client_windows).activate(tab.id());
-    }
+    let live = state.browser.all_tabs().unwrap_or_default();
+    crate::lock(&state.client_windows).open(
+        tab.id(),
+        matches!(params.r#type, CreateType::Tab),
+        background,
+        &live,
+    );
+    crate::bidi::browser_mod::sync_page_focus(state).await;
     Ok(CreateResult {
         context: browsing_context_id(tab.id(), FrameId::MAIN),
         user_context: Some(user_context_id(&user_context)),
@@ -443,6 +448,7 @@ pub(crate) async fn activate(
     }
     let _transition = state.client_window_transition.lock().await;
     crate::lock(&state.client_windows).activate(tab.id());
+    crate::bidi::browser_mod::sync_page_focus(state).await;
     Ok(EmptyResult::default())
 }
 

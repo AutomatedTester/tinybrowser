@@ -257,6 +257,7 @@ impl Engine {
             common,
             engine_id,
             emulation: Rc::new(RefCell::new(crate::protocol::Emulation::default())),
+            page_state: Rc::new(RefCell::new(crate::protocol::PageState::default())),
             js_runtime: group.js_runtime.handle(),
             documents: Rc::clone(&group.documents),
             registry: Rc::clone(&group.registry),
@@ -336,6 +337,7 @@ impl Engine {
             common,
             engine_id,
             emulation: Rc::new(RefCell::new(crate::protocol::Emulation::default())),
+            page_state: Rc::new(RefCell::new(crate::protocol::PageState::default())),
             js_runtime,
             documents,
             registry,
@@ -1397,6 +1399,7 @@ impl Engine {
                 .emulation
                 .borrow_mut()
                 .clone_from(&mount.tab.emulation);
+            *self.runtime.page_state.borrow_mut() = mount.tab.page;
         }
         self.remove_descendants(frame);
         self.release_frame_workers(frame);
@@ -1425,6 +1428,7 @@ impl Engine {
                 .emulation
                 .borrow_mut()
                 .clone_from(&tab.emulation);
+            *self.runtime.page_state.borrow_mut() = tab.page;
         }
         self.remove_descendants(frame);
         self.release_frame_workers(frame);
@@ -1620,6 +1624,24 @@ impl Engine {
                 .runtime
                 .js_runtime
                 .set_time_zone(crate::protocol::TimeZone::host()),
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/interaction.html#system-visibility-state
+    pub fn set_page_state(&mut self, state: crate::protocol::PageState) {
+        let previous = *self.runtime.page_state.borrow();
+        if previous == state {
+            return;
+        }
+        *self.runtime.page_state.borrow_mut() = state;
+        if previous.hidden != state.hidden {
+            let frames: Vec<FrameId> = self.frames.keys().copied().collect();
+            for frame in frames {
+                if let Some(document) = self.frames.get_mut(&frame) {
+                    document.report_visibility_change();
+                }
+            }
+            self.reconcile_frames();
         }
     }
 
@@ -4151,6 +4173,42 @@ mod media_emulation_tests {
 
     fn keyword(value: MediaKeyword) -> MediaFeatureValue {
         MediaFeatureValue::Keyword(value)
+    }
+
+    // https://html.spec.whatwg.org/multipage/interaction.html#update-the-visibility-state
+    #[test]
+    fn page_focus_drives_visibility_state_has_focus_and_visibilitychange() {
+        let mut engine = engine(Emulation::default());
+        evaluate(
+            &mut engine,
+            "window.changes = []; document.addEventListener('visibilitychange', () => changes.push(document.visibilityState));",
+        );
+        assert_eq!(
+            evaluate(
+                &mut engine,
+                "[document.visibilityState, document.hidden, document.hasFocus()].join()"
+            ),
+            "visible,false,true"
+        );
+        engine.set_page_state(crate::protocol::PageState {
+            hidden: true,
+            unfocused: true,
+        });
+        assert_eq!(
+            evaluate(
+                &mut engine,
+                "[document.visibilityState, document.hidden, document.hasFocus(), changes.join()].join()"
+            ),
+            "hidden,true,false,hidden"
+        );
+        engine.set_page_state(crate::protocol::PageState::default());
+        assert_eq!(
+            evaluate(
+                &mut engine,
+                "[document.visibilityState, document.hasFocus(), changes.join()].join()"
+            ),
+            "visible,true,hidden,visible"
+        );
     }
 
     // https://w3c.github.io/webdriver-bidi/#command-emulation-setMediaFeaturesOverride
@@ -7083,6 +7141,7 @@ mod local_popup_tests {
             secure_context: Some(false),
             time_zone: None,
             emulation: crate::protocol::Emulation::default(),
+            page: crate::protocol::PageState::default(),
         };
         let services = Arc::new(NullServices::opening_local_window(2, tab, false));
         let mut engine = Engine::in_group(

@@ -182,16 +182,20 @@ impl<'js> document_generated::Document<'js> for JsNode {
     }
 
     // https://html.spec.whatwg.org/multipage/interaction.html#dom-document-hidden
-    fn get_hidden(&self, _ctx: &Ctx<'js>) -> Result<bool> {
-        Ok(false)
+    fn get_hidden(&self, ctx: &Ctx<'js>) -> Result<bool> {
+        Ok(page_hidden(ctx))
     }
 
     // https://html.spec.whatwg.org/multipage/interaction.html#dom-document-visibilitystate
     fn get_visibility_state(
         &self,
-        _ctx: &Ctx<'js>,
+        ctx: &Ctx<'js>,
     ) -> Result<document_generated::DocumentVisibilityState> {
-        Ok(document_generated::DocumentVisibilityState::Visible)
+        Ok(if page_hidden(ctx) {
+            document_generated::DocumentVisibilityState::Hidden
+        } else {
+            document_generated::DocumentVisibilityState::Visible
+        })
     }
 
     // https://dom.spec.whatwg.org/#dom-document-activeelement
@@ -841,6 +845,7 @@ impl JsNode {
             let focused_frame = world.runtime.shared.lock().focused_frame;
             world.is_main_document(self.handle.get().0)
                 && (frame == crate::protocol::FrameId::MAIN || frame == focused_frame)
+                && !world.runtime.page_state.borrow().unfocused
         })
     }
 
@@ -2821,3 +2826,8 @@ fn public_suffix(host: &str) -> Option<&str> {
 crate::js::host_fn::host_fn!(wrap_push_custom_construction = push_custom_construction(ctx, value: Value<'js>) -> try ());
 crate::js::host_fn::host_fn!(wrap_discard_custom_construction = discard_custom_construction(ctx, value: Value<'js>) -> try ());
 crate::js::host_fn::host_fn!(wrap_has_custom_construction = has_custom_construction(ctx, ) -> try bool);
+
+// https://html.spec.whatwg.org/multipage/interaction.html#visibility-state
+fn page_hidden(ctx: &Ctx<'_>) -> bool {
+    world(ctx).is_ok_and(|world| world.borrow().runtime.page_state.borrow().hidden)
+}

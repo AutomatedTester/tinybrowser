@@ -150,6 +150,10 @@ pub enum Command {
     SetEmulation {
         emulation: Box<renderer::Emulation>,
     },
+    // https://html.spec.whatwg.org/multipage/interaction.html#system-visibility-state
+    SetPageState {
+        state: renderer::PageState,
+    },
     ContentSize {
         frame: FrameId,
     },

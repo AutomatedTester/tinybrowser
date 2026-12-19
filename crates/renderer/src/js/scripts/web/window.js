@@ -107,4 +107,8 @@
   method('getSelection', function getSelection() {
     return document.getSelection();
   });
+  // https://html.spec.whatwg.org/multipage/interaction.html#update-the-visibility-state
+  host.__tbVisibilityChanged = () => {
+    host.__tbDispatchTargetTrusted(document, new __tbEventConstructor('visibilitychange', { bubbles: true }));
+  };
 }

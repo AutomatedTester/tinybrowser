@@ -629,6 +629,8 @@ pub struct TabState {
     pub time_zone: Option<TimeZone>,
     // https://w3c.github.io/webdriver-bidi/#module-emulation
     pub emulation: Emulation,
+    // https://html.spec.whatwg.org/multipage/interaction.html#system-visibility-state
+    pub page: PageState,
 }
 
 // https://w3c.github.io/webdriver-bidi/#get-webdriver-configuration-value
@@ -650,6 +652,15 @@ pub struct Emulation {
     pub max_touch_points: Option<u32>,
     // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-network-is-offline
     pub offline: bool,
+}
+
+// https://html.spec.whatwg.org/multipage/interaction.html#system-visibility-state
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageState {
+    // https://html.spec.whatwg.org/multipage/interaction.html#visibility-state
+    pub hidden: bool,
+    // https://html.spec.whatwg.org/multipage/interaction.html#has-focus-steps
+    pub unfocused: bool,
 }
 
 // https://w3c.github.io/webdriver-bidi/#geolocation-override
