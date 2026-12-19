@@ -1562,62 +1562,71 @@ impl TabNetworkHandle {
     ) -> Result<DialOutcome, DialFailure> {
         let started = Instant::now();
         let (mut request_meta, _keepalive) = self.begin_dial(request)?;
-        if request.url.scheme() == crate::extension::EXTENSION_SCHEME {
-            return self.extension_dial(request, initiator, request_meta.as_ref());
-        }
-        let resource_type = dnr_resource_type(request.policy, request.frame);
-        let initiator_url = origin_url(initiator);
-        let (dnr, current) = match self.dnr_dial_preflight(
-            request,
-            resource_type,
-            initiator_url.as_ref(),
-            top_frame,
-            request_meta.as_ref(),
-        )? {
-            DnrDialPreflight::Proceed(dnr, current) => (dnr, current),
-            // https://fetch.spec.whatwg.org/#concept-filtered-response-opaque-redirect
-            DnrDialPreflight::OpaqueRedirect(url) => {
-                return Ok(DialOutcome::opaque_redirect(url, request.method.clone()));
+        let pending = AbortedDial {
+            broker: Arc::clone(&self.broker),
+            meta: request_meta.clone(),
+        };
+        let result = async {
+            if request.url.scheme() == crate::extension::EXTENSION_SCHEME {
+                return self.extension_dial(request, initiator, request_meta.as_ref());
             }
-        };
-        let dial_initiator = dial::Initiator {
-            origin: initiator,
-            space: initiator_space,
-            redirect,
-        };
-        if let Some(meta) = request_meta.as_mut() {
-            self.record_request_cookies(meta, &current, dial_initiator, started);
+            let resource_type = dnr_resource_type(request.policy, request.frame);
+            let initiator_url = origin_url(initiator);
+            let (dnr, current) = match self.dnr_dial_preflight(
+                request,
+                resource_type,
+                initiator_url.as_ref(),
+                top_frame,
+                request_meta.as_ref(),
+            )? {
+                DnrDialPreflight::Proceed(dnr, current) => (dnr, current),
+                // https://fetch.spec.whatwg.org/#concept-filtered-response-opaque-redirect
+                DnrDialPreflight::OpaqueRedirect(url) => {
+                    return Ok(DialOutcome::opaque_redirect(url, request.method.clone()));
+                }
+            };
+            let dial_initiator = dial::Initiator {
+                origin: initiator,
+                space: initiator_space,
+                redirect,
+            };
+            if let Some(meta) = request_meta.as_mut() {
+                self.record_request_cookies(meta, &current, dial_initiator, started);
+            }
+            logging::trace!(
+                target: "browser::net",
+                "request start {:?} {}",
+                request.policy.kind(),
+                crate::actor::log_url(&current.url)
+            );
+            let modified_request = match self
+                .intercept_before_dial(request_meta.as_mut(), &current, dial_initiator)
+                .await?
+            {
+                DialIntercept::Synthetic(outcome) => return Ok(*outcome),
+                DialIntercept::Continue(modified) => modified,
+            };
+            let effective = modified_request.map_or(*current, |next| *next);
+            if let Some(meta) = request_meta.as_mut() {
+                meta.body_size = effective
+                    .has_body()
+                    .then(|| u64::try_from(effective.body.len()).unwrap_or(u64::MAX));
+                self.broker
+                    .record_request_body(meta.request_id, meta.tab, &effective);
+            }
+            self.exchange(DialExchange {
+                request: &effective,
+                initiator: dial_initiator,
+                owner,
+                started,
+                request_meta,
+                dnr: *dnr,
+            })
+            .await
         }
-        logging::trace!(
-            target: "browser::net",
-            "request start {:?} {}",
-            request.policy.kind(),
-            crate::actor::log_url(&current.url)
-        );
-        let modified_request = match self
-            .intercept_before_dial(request_meta.as_mut(), &current, dial_initiator)
-            .await?
-        {
-            DialIntercept::Synthetic(outcome) => return Ok(*outcome),
-            DialIntercept::Continue(modified) => modified,
-        };
-        let effective = modified_request.map_or(*current, |next| *next);
-        if let Some(meta) = request_meta.as_mut() {
-            meta.body_size = effective
-                .has_body()
-                .then(|| u64::try_from(effective.body.len()).unwrap_or(u64::MAX));
-            self.broker
-                .record_request_body(meta.request_id, meta.tab, &effective);
-        }
-        self.exchange(DialExchange {
-            request: &effective,
-            initiator: dial_initiator,
-            owner,
-            started,
-            request_meta,
-            dnr: *dnr,
-        })
-        .await
+        .await;
+        pending.settle();
+        result
     }
 
     async fn exchange(&self, exchange: DialExchange<'_>) -> Result<DialOutcome, DialFailure> {
@@ -1666,7 +1675,10 @@ impl TabNetworkHandle {
                 )
                 .await;
             let result = match result {
-                Ok(outcome) => {
+                Ok(dial::Dialed {
+                    outcome,
+                    from_cache,
+                }) => {
                     match self
                         .intercept_dial_response(
                             request_meta.as_ref(),
@@ -1675,6 +1687,7 @@ impl TabNetworkHandle {
                             InterceptedDial {
                                 request: current,
                                 initiator,
+                                from_cache,
                             },
                         )
                         .await
@@ -1846,7 +1859,7 @@ impl TabNetworkHandle {
             status_text: outcome.status_text.clone(),
             headers: outcome.headers.clone(),
             mime_type: mime,
-            from_cache: false,
+            from_cache: source.from_cache,
         };
         match self.broker.response_started(meta, &resp_meta).await {
             ResponseAction::Proceed => {
@@ -1884,7 +1897,7 @@ impl TabNetworkHandle {
                     status_text: outcome.status_text.clone(),
                     headers: outcome.headers.clone(),
                     mime_type: mime_from_headers(&outcome.headers),
-                    from_cache: false,
+                    from_cache: source.from_cache,
                 };
                 self.authenticate_dial_response(meta, owner, outcome, updated, eligibility, source)
                     .await
@@ -2766,10 +2779,33 @@ struct DialRetry {
     method: Method,
 }
 
+// https://fetch.spec.whatwg.org/#fetch-controller-abort
+struct AbortedDial {
+    broker: Arc<NetworkBroker>,
+    meta: Option<RequestMeta>,
+}
+
+impl AbortedDial {
+    fn settle(mut self) {
+        self.meta = None;
+    }
+}
+
+impl Drop for AbortedDial {
+    fn drop(&mut self) {
+        if let Some(meta) = self.meta.take() {
+            self.broker
+                .fetch_error(&meta, &meta.url, "net::ERR_ABORTED");
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct InterceptedDial<'a> {
     request: &'a DialRequest,
     initiator: dial::Initiator<'a>,
+    // https://w3c.github.io/webdriver-bidi/#type-network-ResponseData
+    from_cache: bool,
 }
 
 enum DialIntercept {

@@ -61,10 +61,18 @@ pub enum DialDelivery<'a, P> {
 
 enum HeadResult<P> {
     Done(Box<DialOutcome>),
+    // https://w3c.github.io/webdriver-bidi/#type-network-ResponseData
+    Stored(Box<DialOutcome>),
     Response {
         response: Box<net::Response>,
         permit: P,
     },
+}
+
+pub struct Dialed {
+    pub outcome: DialOutcome,
+    // https://w3c.github.io/webdriver-bidi/#type-network-ResponseData
+    pub from_cache: bool,
 }
 
 #[derive(Clone)]
@@ -111,14 +119,20 @@ impl Dialer {
         options: DialOptions,
         admission: &A,
         delivery: DialDelivery<'_, A::Permit>,
-    ) -> Result<DialOutcome, DialFailure>
+    ) -> Result<Dialed, DialFailure>
     where
         A: Admission,
     {
-        let outcome = self
+        let Dialed {
+            outcome,
+            from_cache,
+        } = self
             .dial_unfiltered(request, initiator, partition, options, admission, delivery)
             .await?;
-        Ok(orb_filter(request, outcome))
+        Ok(Dialed {
+            outcome: orb_filter(request, outcome),
+            from_cache,
+        })
     }
 
     async fn dial_unfiltered<A>(
@@ -129,7 +143,7 @@ impl Dialer {
         options: DialOptions,
         admission: &A,
         delivery: DialDelivery<'_, A::Permit>,
-    ) -> Result<DialOutcome, DialFailure>
+    ) -> Result<Dialed, DialFailure>
     where
         A: Admission,
     {
@@ -145,10 +159,17 @@ impl Dialer {
         if let Some(cookie) = self.agent.outbound_cookie_header(&outbound) {
             sent.push(("cookie".to_owned(), cookie));
         }
+        let mut from_cache = false;
         let result = match self
             .fetch_head(request, &sent, initiator, partition, outbound, admission)
             .await?
         {
+            HeadResult::Stored(outcome) => {
+                from_cache = true;
+                self.cache
+                    .remember(request, &sent, initiator.origin, partition, &outcome);
+                Ok(*outcome)
+            }
             HeadResult::Done(outcome) => {
                 self.cache
                     .remember(request, &sent, initiator.origin, partition, &outcome);
@@ -185,7 +206,10 @@ impl Dialer {
                 &outcome.final_url,
             );
         }
-        result
+        result.map(|outcome| Dialed {
+            outcome,
+            from_cache,
+        })
     }
 
     async fn fetch_head<A: Admission>(
@@ -203,7 +227,7 @@ impl Dialer {
                 .cache
                 .read(request, sent, initiator.origin, partition)?
             {
-                CacheDecision::Hit(hit) => return Ok(HeadResult::Done(Box::new(hit))),
+                CacheDecision::Hit(hit) => return Ok(HeadResult::Stored(Box::new(hit))),
                 CacheDecision::Miss {
                     stored, validators, ..
                 } => (stored, validators),
@@ -560,6 +584,8 @@ mod tests {
             )
             .await
             .expect("first dial");
+        assert!(!first.from_cache);
+        let first = first.outcome;
         assert_eq!(first.status, 200);
         let revalidated = dialer
             .dial(
@@ -572,6 +598,8 @@ mod tests {
             )
             .await
             .expect("revalidated dial");
+        assert!(!revalidated.from_cache, "a 304 is validated, not local");
+        let revalidated = revalidated.outcome;
         assert_eq!(
             transport.conditional.lock().unwrap().as_deref(),
             Some("\"e\"")
@@ -601,6 +629,8 @@ mod tests {
             )
             .await
             .expect("cached dial");
+        assert!(cached.from_cache);
+        let cached = cached.outcome;
         assert!(matches!(&cached.body, ResponseBody::Bytes(bytes) if bytes == b"body{}"));
         assert_eq!(
             transport.calls.load(Ordering::SeqCst),
@@ -656,7 +686,8 @@ mod tests {
                 DialDelivery::Buffered,
             )
             .await
-            .expect("first dial");
+            .expect("first dial")
+            .outcome;
         assert_eq!(first.status, 200);
         assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
         assert_eq!(transport.last_extra.lock().unwrap().as_deref(), Some("99"));
@@ -676,7 +707,8 @@ mod tests {
             )
             .await
             .expect("cached dial");
-        assert_eq!(cached.status, 200);
+        assert!(cached.from_cache);
+        assert_eq!(cached.outcome.status, 200);
         assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
     }
 
@@ -713,7 +745,8 @@ mod tests {
                 DialDelivery::Buffered,
             )
             .await
-            .expect("sheet dial");
+            .expect("sheet dial")
+            .outcome;
 
         let font_req = test_request(
             "https://cdn.test/font.woff2",
@@ -730,7 +763,8 @@ mod tests {
                 DialDelivery::Buffered,
             )
             .await
-            .expect("font dial");
+            .expect("font dial")
+            .outcome;
         assert_eq!(
             transport.last_referer.lock().unwrap().as_deref(),
             Some("https://cdn.test/style.css")
