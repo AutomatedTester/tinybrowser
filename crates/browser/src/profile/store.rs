@@ -29,7 +29,8 @@ impl ProfileStorage for MemoryProfileStorage {
         Ok(())
     }
 
-    fn save_cookies(&self, _cookies: &CookieStore) -> io::Result<()> {
+    fn save_cookies(&self, cookies: &CookieStore) -> io::Result<()> {
+        cookies.mark_clean();
         Ok(())
     }
 
