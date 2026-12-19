@@ -51,8 +51,7 @@ impl Session {
             }
             cdp::Command::GetOuterHtml(params) => {
                 let node =
-                    NodeTarget::new(params.node_id, params.backend_node_id, params.object_id)?
-                        .required()?;
+                    NodeTarget::new(params.node_id, params.backend_node_id, params.object_id)?;
                 reply::<cdp::GetOuterHtmlParams>(outer_html(tab, &node).await?)
             }
             cdp::Command::GetAttributes(params) => {
@@ -144,6 +143,7 @@ struct NodeTarget {
     object: Option<String>,
 }
 
+#[derive(Clone, Copy)]
 enum TargetNode {
     Default,
     Node(u64),
@@ -215,10 +215,34 @@ impl NodeTarget {
         };
         run(node).await
     }
+
+    async fn with_inspector_node<T, F, Fut>(
+        &self,
+        tab: &TabHandle,
+        run: F,
+    ) -> Result<T, DispatchError>
+    where
+        F: FnOnce(u64) -> Fut,
+        Fut: Future<Output = Result<T, DispatchError>>,
+    {
+        let node = inspector_node(self.resolve(tab).await?)?;
+        run(node).await
+    }
 }
 
 fn missing_node() -> DispatchError {
     DispatchError::Failed("Could not find node with given id".to_owned())
+}
+
+// https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/core/inspector/inspector_dom_agent.cc — an absent identifier is invalid params, a zero or unknown id is a missing node
+fn inspector_node(target: TargetNode) -> Result<u64, DispatchError> {
+    match target {
+        TargetNode::Node(id) if id != 0 => Ok(id),
+        TargetNode::Node(_) | TargetNode::Missing => Err(missing_node()),
+        TargetNode::Default => Err(DispatchError::InvalidParams(
+            "Either nodeId, backendNodeId or objectId must be specified".to_owned(),
+        )),
+    }
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getDocument
@@ -376,11 +400,9 @@ async fn describe_node(
     target: &NodeTarget,
 ) -> Result<cdp::DescribeNodeResult, DispatchError> {
     let reply = target
-        .with(
-            tab,
-            || Err(missing_node()),
-            |node| dom_request(tab, DomRequest::DescribeNode { node }),
-        )
+        .with_inspector_node(tab, |node| {
+            dom_request(tab, DomRequest::DescribeNode { node })
+        })
         .await?;
     let DomReply::Described { node } = reply else {
         return Err(DispatchError::BadHelperReply("DOM.describeNode"));
@@ -399,11 +421,9 @@ async fn outer_html(
     target: &NodeTarget,
 ) -> Result<cdp::GetOuterHtmlResult, DispatchError> {
     let reply = target
-        .with(
-            tab,
-            || Err(missing_node()),
-            |node| dom_request(tab, DomRequest::GetOuterHtml { node }),
-        )
+        .with_inspector_node(tab, |node| {
+            dom_request(tab, DomRequest::GetOuterHtml { node })
+        })
         .await?;
     let DomReply::OuterHtml { outer_html } = reply else {
         return Err(DispatchError::BadHelperReply("DOM.getOuterHTML"));
@@ -522,11 +542,9 @@ async fn box_model(
     target: &NodeTarget,
 ) -> Result<cdp::GetBoxModelResult, DispatchError> {
     let reply = target
-        .with(
-            tab,
-            || Err(box_model_unavailable()),
-            |node| dom_request(tab, DomRequest::GetBoxModel { node }),
-        )
+        .with_inspector_node(tab, |node| {
+            dom_request(tab, DomRequest::GetBoxModel { node })
+        })
         .await?;
     let DomReply::BoxModel { model } = reply else {
         return Err(DispatchError::BadHelperReply("DOM.getBoxModel"));
@@ -551,19 +569,15 @@ async fn content_quads(
     target: &NodeTarget,
 ) -> Result<cdp::GetContentQuadsResult, DispatchError> {
     target
-        .with(
-            tab,
-            || Ok(cdp::GetContentQuadsResult { quads: Vec::new() }),
-            |node| async move {
-                let reply = dom_request(tab, DomRequest::GetContentQuads { node }).await?;
-                let DomReply::ContentQuads { quads } = reply else {
-                    return Err(DispatchError::BadHelperReply("DOM.getContentQuads"));
-                };
-                Ok(cdp::GetContentQuadsResult {
-                    quads: quads.iter().map(|quad| quad.to_vec()).collect(),
-                })
-            },
-        )
+        .with_inspector_node(tab, |node| async move {
+            let reply = dom_request(tab, DomRequest::GetContentQuads { node }).await?;
+            let DomReply::ContentQuads { quads } = reply else {
+                return Err(DispatchError::BadHelperReply("DOM.getContentQuads"));
+            };
+            Ok(cdp::GetContentQuadsResult {
+                quads: quads.iter().map(|quad| quad.to_vec()).collect(),
+            })
+        })
         .await
 }
 
@@ -657,4 +671,35 @@ async fn set_file_input_files(
          return host.__tbWebDriverUpload(el, {files_json}, false, false) === 'ok';"
     );
     run_mutation(tab, &target, &action).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TargetNode, inspector_node};
+
+    #[test]
+    fn inspector_node_rejects_a_zero_or_absent_identifier() {
+        assert_eq!(inspector_node(TargetNode::Node(7)).expect("bound node"), 7);
+
+        let zero = inspector_node(TargetNode::Node(0)).expect_err("zero node id");
+        assert_eq!(zero.code(), -32000);
+        assert_eq!(
+            zero.message("DOM.describeNode"),
+            "Could not find node with given id"
+        );
+
+        let missing = inspector_node(TargetNode::Missing).expect_err("missing node");
+        assert_eq!(missing.code(), -32000);
+        assert_eq!(
+            missing.message("DOM.describeNode"),
+            "Could not find node with given id"
+        );
+
+        let absent = inspector_node(TargetNode::Default).expect_err("absent identifier");
+        assert_eq!(absent.code(), -32602);
+        assert_eq!(
+            absent.message("DOM.describeNode"),
+            "Invalid params: Either nodeId, backendNodeId or objectId must be specified"
+        );
+    }
 }

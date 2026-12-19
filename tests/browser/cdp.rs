@@ -739,6 +739,173 @@ fn dom_attributes_require_an_element_and_an_identifier() {
 }
 
 #[test]
+fn dom_inspector_methods_reject_a_zero_or_absent_node_id() {
+    let (_fixture, mut client) = start();
+    let server = TestServer::start(
+        vec![(
+            "/",
+            ok(
+                "text/html",
+                b"<!doctype html><html><body><p id=\"x\">hi</p></body></html>",
+            ),
+        )],
+        None,
+    );
+    let server_addr = server.address();
+    let session = crate::fixture::load_page(
+        &mut client,
+        &format!("http://{server_addr}/"),
+        Duration::from_secs(10),
+    );
+
+    let document = client
+        .call("DOM.getDocument", &json!({}), Some(&session))
+        .expect("document");
+    let root = document["root"]["nodeId"].as_u64().expect("root id");
+
+    let no_match = client
+        .call(
+            "DOM.querySelector",
+            &json!({"nodeId": root, "selector": "#missing"}),
+            Some(&session),
+        )
+        .expect("query without a match");
+    assert_eq!(no_match, json!({"nodeId": 0}));
+
+    for method in [
+        "DOM.describeNode",
+        "DOM.getBoxModel",
+        "DOM.getContentQuads",
+        "DOM.getOuterHTML",
+    ] {
+        let zero = client
+            .call(method, &json!({"nodeId": 0}), Some(&session))
+            .expect_err(method);
+        assert!(
+            zero.to_string()
+                .contains("Could not find node with given id"),
+            "{method}: {zero}"
+        );
+
+        let backend_zero = client
+            .call(method, &json!({"backendNodeId": 0}), Some(&session))
+            .expect_err(method);
+        assert!(
+            backend_zero
+                .to_string()
+                .contains("Could not find node with given id"),
+            "{method}: {backend_zero}"
+        );
+
+        let absent = client
+            .call(method, &json!({}), Some(&session))
+            .expect_err(method);
+        assert!(
+            absent
+                .to_string()
+                .contains("Either nodeId, backendNodeId or objectId must be specified"),
+            "{method}: {absent}"
+        );
+    }
+}
+
+#[test]
+fn dom_inspector_methods_accept_a_valid_node_id() {
+    let (_fixture, mut client) = start();
+    let server = TestServer::start(
+        vec![(
+            "/",
+            ok(
+                "text/html",
+                b"<!doctype html><html><body><p id=\"x\">hi</p></body></html>",
+            ),
+        )],
+        None,
+    );
+    let server_addr = server.address();
+    let session = crate::fixture::load_page(
+        &mut client,
+        &format!("http://{server_addr}/"),
+        Duration::from_secs(10),
+    );
+
+    let document = client
+        .call("DOM.getDocument", &json!({}), Some(&session))
+        .expect("document");
+    let root = document["root"]["nodeId"].as_u64().expect("root id");
+    let found = client
+        .call(
+            "DOM.querySelector",
+            &json!({"nodeId": root, "selector": "p"}),
+            Some(&session),
+        )
+        .expect("query");
+    let paragraph = found["nodeId"].as_u64().expect("paragraph id");
+
+    let described = client
+        .call(
+            "DOM.describeNode",
+            &json!({"nodeId": paragraph}),
+            Some(&session),
+        )
+        .expect("describe element");
+    assert_eq!(described["node"]["nodeName"], json!("P"));
+    assert_eq!(described["node"]["attributes"], json!(["id", "x"]));
+
+    let described_root = client
+        .call("DOM.describeNode", &json!({"nodeId": root}), Some(&session))
+        .expect("describe document");
+    assert_eq!(described_root["node"]["nodeType"], json!(9));
+
+    let model = client
+        .call(
+            "DOM.getBoxModel",
+            &json!({"nodeId": paragraph}),
+            Some(&session),
+        )
+        .expect("box model");
+    assert!(
+        model["model"]["width"]
+            .as_i64()
+            .is_some_and(|width| width > 0),
+        "{model}"
+    );
+    assert!(
+        model["model"]["height"]
+            .as_i64()
+            .is_some_and(|height| height > 0),
+        "{model}"
+    );
+
+    let quads = client
+        .call(
+            "DOM.getContentQuads",
+            &json!({"nodeId": paragraph}),
+            Some(&session),
+        )
+        .expect("content quads");
+    let quad = quads["quads"][0].as_array().expect("one quad");
+    let right = quad[2].as_f64().expect("right edge");
+    let left = quad[0].as_f64().expect("left edge");
+    assert!(right > left, "{quads}");
+
+    let element = client
+        .call(
+            "DOM.getOuterHTML",
+            &json!({"nodeId": paragraph}),
+            Some(&session),
+        )
+        .expect("element outerHTML");
+    assert_eq!(element, json!({"outerHTML": "<p id=\"x\">hi</p>"}));
+
+    let whole = client
+        .call("DOM.getOuterHTML", &json!({"nodeId": root}), Some(&session))
+        .expect("document outerHTML");
+    let html = whole["outerHTML"].as_str().expect("document html");
+    assert!(html.contains("<p id=\"x\">hi</p>"), "{html}");
+}
+
+#[test]
 fn dom_resolve_node_returns_an_object_id_runtime_can_use() {
     let (_fixture, mut client) = start();
     let server = TestServer::start(
