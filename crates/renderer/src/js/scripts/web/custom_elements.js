@@ -7,6 +7,7 @@
   // https://dom.spec.whatwg.org/#move
   const atomicMoves = host.slots();
   const pending = new __tbPrivateMap();
+  const pendingParsed = new Set();
   let definitionRunning = false;
   const enqueueReaction = host.__tbEnqueueCustomReaction;
   const pushReactions = host.__tbPushCustomReactions;
@@ -34,7 +35,7 @@
   const nodeTypeGetter = __tbGetOwnPropertyDescriptor(Node.prototype, 'nodeType').get;
   const firstChildGetter = __tbGetOwnPropertyDescriptor(Node.prototype, 'firstChild').get;
   const nextSiblingGetter = __tbGetOwnPropertyDescriptor(Node.prototype, 'nextSibling').get;
-  const shadowRootGetter = __tbGetOwnPropertyDescriptor(Element.prototype, 'shadowRoot').get;
+  const internalShadowRootOf = host.__tbShadowRootOf;
   const listLengthGetter = __tbGetOwnPropertyDescriptor(NodeList.prototype, 'length').get;
   const listItem = NodeList.prototype.item;
   const recordGetters = __tbObjectCreate(null);
@@ -50,8 +51,9 @@
     return nativeApply(connectedGetter, element, []);
   }
 
-  function shadowRootOf(host) {
-    return nativeApply(shadowRootGetter, host, []) || null;
+  // https://dom.spec.whatwg.org/#concept-shadow-including-descendant
+  function anyShadowRootOf(element) {
+    return internalShadowRootOf(element) || null;
   }
 
   // https://dom.spec.whatwg.org/#concept-shadow-including-tree-order
@@ -60,7 +62,7 @@
     const type = nativeApply(nodeTypeGetter, root, []);
     if (type === 1) {
       callback(root);
-      const shadow = shadowRootOf(root);
+      const shadow = anyShadowRootOf(root);
       if (shadow) visitElements(shadow, callback);
     } else if (type !== 9 && type !== 11) {
       return;
@@ -347,6 +349,51 @@
     });
   }
   // https://dom.spec.whatwg.org/#concept-node-insert
+  host.__tbHasCustomElement = function(name) {
+    return definitions.has(name);
+  };
+  // https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token
+  host.__tbConstructParsedElement = function(element) {
+    const definition = definitions.get(localNameOf(element));
+    if (!definition || upgraded.has(element)) return false;
+    upgraded.add(element);
+    nativeApply(observe, observer, [element, observerOptions]);
+    try {
+      host.__tbPushCustomConstruction(element);
+      let constructed;
+      try {
+        constructed = nativeConstruct(definition.constructor, [], definition.constructor);
+      } finally {
+        host.__tbDiscardCustomConstruction(element);
+      }
+      if (constructed !== element) throw new TypeError('custom element constructor returned another object');
+      // https://html.spec.whatwg.org/multipage/custom-elements.html#upgrades
+      __tbSetPrototypeOf(element, definition.constructor.prototype);
+      pendingParsed.add(element);
+      return true;
+    } catch (error) {
+      console.error(error);
+      return false;
+    }
+  };
+  host.__tbFinishParsedElement = function(element) {
+    const definition = definitions.get(localNameOf(element));
+    if (!definition) return;
+    pushReactions();
+    try {
+      for (const name of definition.observed) {
+        if (nativeApply(hasAttribute, element, [name])) {
+          invoke(element, 'attributeChangedCallback', [name, null, nativeApply(getAttribute, element, [name]), null]);
+        }
+      }
+    } finally { popReactions(); }
+  };
+  host.__tbNotifyParsedConnected = function(root) {
+    pendingParsed.delete(root);
+    if (!isConnected(root) || definitions.size === 0) return;
+    pushReactions();
+    try { notifyConnected(root); } finally { popReactions(); }
+  };
   host.__tbUpgradeParsedTree = function(root) {
     if (!isConnected(root)) return;
     upgradeFromNodeDocument(root);

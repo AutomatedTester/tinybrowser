@@ -13,6 +13,8 @@ use markup5ever::TokenizerResult;
 
 use crate::documents::DocumentStore;
 
+type ElementCreatedHook = Rc<dyn Fn(NodeId)>;
+
 #[derive(Clone)]
 pub struct DocumentHandle {
     store: Rc<RefCell<DocumentStore>>,
@@ -25,6 +27,8 @@ pub struct DocumentHandle {
     document_element: Rc<Cell<bool>>,
     // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
     current_line: Cell<u64>,
+    // https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token
+    on_element_created: Rc<RefCell<Option<ElementCreatedHook>>>,
 }
 
 impl DocumentHandle {
@@ -36,7 +40,13 @@ impl DocumentHandle {
             inserted: Rc::new(RefCell::new(Vec::new())),
             document_element: Rc::new(Cell::new(false)),
             current_line: Cell::new(1),
+            on_element_created: Rc::new(RefCell::new(None)),
         }
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token
+    pub fn set_element_created_hook(&self, hook: impl Fn(NodeId) + 'static) {
+        *self.on_element_created.borrow_mut() = Some(Rc::new(hook));
     }
 }
 
@@ -75,32 +85,41 @@ impl DocMutator for DocumentHandle {
     // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
     fn on_node_inserted(&self, node: NodeId) {
         self.inserted.borrow_mut().push(node);
-        let (document_element, script) = self.with_document(|doc| {
+        let (document_element, script, custom) = self.with_document(|doc| {
             let Some(data) = doc.get_node(node) else {
-                return (false, false);
+                return (false, false, false);
             };
             let Some(element) = data.data.downcast_element() else {
-                return (false, false);
+                return (false, false, false);
             };
             let name = element.name.local.as_str();
             (
                 name.eq_ignore_ascii_case("html") && data.parent == Some(doc.root_node().id),
                 name.eq_ignore_ascii_case("script"),
+                // https://html.spec.whatwg.org/multipage/custom-elements.html#valid-custom-element-name
+                element.name.ns == markup5ever::ns!(html)
+                    && name.contains('-')
+                    && data.parent.is_none(),
             )
         });
         if document_element {
             self.document_element.set(true);
         }
-        if !script {
-            return;
+        if script {
+            // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
+            let line = u32::try_from(self.current_line.get()).unwrap_or(u32::MAX);
+            let mut store = self.store.borrow_mut();
+            let parsed = store
+                .get_mut(self.id)
+                .expect("streaming parser outlived its document");
+            parsed.script_lines.insert(node, line);
         }
-        // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
-        let line = u32::try_from(self.current_line.get()).unwrap_or(u32::MAX);
-        let mut store = self.store.borrow_mut();
-        let parsed = store
-            .get_mut(self.id)
-            .expect("streaming parser outlived its document");
-        parsed.script_lines.insert(node, line);
+        if custom {
+            let hook = self.on_element_created.borrow().clone();
+            if let Some(hook) = hook {
+                hook(node);
+            }
+        }
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream

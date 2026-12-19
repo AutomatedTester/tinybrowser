@@ -26,6 +26,9 @@ mod select_props;
 mod zoom;
 
 pub(super) use core::{compare_node_position, insert_converted_node};
+pub(crate) use core::{
+    construct_parsed_element, finish_parsed_element, has_custom_element, notify_parsed_connected,
+};
 pub(super) use document::{create_node, install_custom_construction};
 
 pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {

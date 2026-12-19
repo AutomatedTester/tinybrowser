@@ -29,6 +29,9 @@ pub(crate) use bindings::ResourceTiming;
 pub(crate) use bindings::install_parsed_handlers;
 pub(crate) use bindings::selector_matching_elements;
 pub(crate) use bindings::{bounding_rect, element_at_point, element_client_rects};
+pub(crate) use bindings::{
+    construct_parsed_element, finish_parsed_element, has_custom_element, notify_parsed_connected,
+};
 
 // https://w3c.github.io/IntersectionObserver/#compute-the-intersection
 #[derive(Clone, Copy)]

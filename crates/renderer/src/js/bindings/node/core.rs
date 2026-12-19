@@ -2267,6 +2267,43 @@ pub(super) fn upgrade_parsed_tree(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
     hook.call((wrapped,))
 }
 
+// https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token
+pub(crate) fn has_custom_element(ctx: &Ctx<'_>, name: &str) -> bool {
+    let Ok(hook) = crate::js::bridge::object(ctx)
+        .and_then(|obj| obj.get::<_, Function>("__tbHasCustomElement"))
+    else {
+        return false;
+    };
+    hook.call::<_, bool>((name,)).unwrap_or(false)
+}
+
+pub(crate) fn construct_parsed_element(ctx: &Ctx<'_>, node: NodeId) -> Result<bool> {
+    let Ok(hook) = crate::js::bridge::object(ctx)?.get::<_, Function>("__tbConstructParsedElement")
+    else {
+        return Ok(false);
+    };
+    let wrapped = wrap_node(ctx, node)?;
+    hook.call((wrapped,))
+}
+
+pub(crate) fn finish_parsed_element(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
+    let Ok(hook) = crate::js::bridge::object(ctx)?.get::<_, Function>("__tbFinishParsedElement")
+    else {
+        return Ok(());
+    };
+    let wrapped = wrap_node(ctx, node)?;
+    hook.call((wrapped,))
+}
+
+pub(crate) fn notify_parsed_connected(ctx: &Ctx<'_>, node: NodeId) -> Result<()> {
+    let Ok(hook) = crate::js::bridge::object(ctx)?.get::<_, Function>("__tbNotifyParsedConnected")
+    else {
+        return Ok(());
+    };
+    let wrapped = wrap_node(ctx, node)?;
+    hook.call((wrapped,))
+}
+
 pub(in crate::js::bindings) fn insert_converted_node(
     ctx: &Ctx<'_>,
     parent: NodeId,
