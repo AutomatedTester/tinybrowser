@@ -28,6 +28,9 @@ mod node;
 mod origin;
 mod performance;
 pub(crate) use node::document::{prepare_classic_script, prepare_parked_classic_script};
+pub(crate) use node::{
+    construct_parsed_element, finish_parsed_element, has_custom_element, notify_parsed_connected,
+};
 mod parsing;
 mod range;
 mod selection;

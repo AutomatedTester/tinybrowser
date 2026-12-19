@@ -7617,4 +7617,61 @@ mod paint_tests {
             "the child viewport itself is 20 device pixels wide"
         );
     }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token
+    #[test]
+    fn the_parser_constructs_an_element_before_attributes_or_children() {
+        let mut engine = engine();
+        mount(
+            &mut engine,
+            "<!doctype html><script>\
+             window.log = [];\
+             customElements.define('x-parsed', class extends HTMLElement {\
+               static get observedAttributes() { return ['id']; }\
+               constructor() {\
+                 super();\
+                 window.log.push('ctor:' + this.attributes.length + ':' + this.childNodes.length + ':' + this.isConnected);\
+               }\
+               attributeChangedCallback(name, oldValue, newValue) {\
+                 window.log.push('attr:' + name + '=' + newValue);\
+               }\
+               connectedCallback() {\
+                 window.log.push('connected:' + this.getAttribute('id') + ':' + this.childNodes.length);\
+               }\
+             });\
+             </script><x-parsed id=a><span>hi</span></x-parsed>",
+        );
+        let _ready = engine.drain_ready();
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "window.log.join('|')")
+                .expect("evaluate"),
+            "ctor:0:0:false|attr:id=a|connected:a:1"
+        );
+    }
+
+    // https://html.spec.whatwg.org/multipage/custom-elements.html#dom-customelementregistry-define
+    #[test]
+    fn define_upgrades_an_element_in_a_closed_shadow_tree() {
+        let mut engine = engine();
+        mount(&mut engine, "<!doctype html><div id=host></div>");
+        let _ready = engine.drain_ready();
+        let _ = engine
+            .eval_in(
+                FrameId::MAIN,
+                "const root = document.getElementById('host').attachShadow({mode: 'closed'});\
+             root.innerHTML = '<x-inner></x-inner>';\
+             window.inner = root.firstChild;\
+             customElements.define('x-inner', class extends HTMLElement {\
+               constructor() { super(); this.built = true; }\
+             });",
+            )
+            .expect("eval");
+        assert_eq!(
+            engine
+                .eval_in(FrameId::MAIN, "String(window.inner.built === true)")
+                .expect("evaluate"),
+            "true"
+        );
+    }
 }
