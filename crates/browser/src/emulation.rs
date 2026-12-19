@@ -230,6 +230,7 @@ impl EmulationConfig {
                 .cloned()
                 .unwrap_or_default(),
             max_touch_points: self.max_touch_points.resolve(tab, user_context).copied(),
+            offline: self.offline(tab, user_context),
         }
     }
 
@@ -547,6 +548,10 @@ mod tests {
         assert!(!config.offline(Some(tab), &user_context));
         config.store(Target::Global, EmulationUpdate::Offline(Some(true)));
         assert!(config.offline(Some(tab), &user_context));
+        assert!(
+            config.resolve(Some(tab), &user_context).offline,
+            "the renderer sees the offline state for navigator.onLine"
+        );
         config.store(
             Target::UserContext(user_context.clone()),
             EmulationUpdate::Offline(Some(false)),

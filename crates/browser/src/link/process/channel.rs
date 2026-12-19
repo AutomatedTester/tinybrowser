@@ -423,6 +423,7 @@ mod tests {
                         renderer::MediaFeatureValue::Keyword(renderer::MediaKeyword::Reduce),
                     )]),
                     max_touch_points: Some(5),
+                    offline: true,
                 },
             };
             let message: crate::wire::ToRenderer = crate::exchange::Frame::Call {

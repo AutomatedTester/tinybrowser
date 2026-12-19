@@ -1223,6 +1223,7 @@ fn emulation(ctx: Ctx<'_>) -> Result<Object<'_>> {
     let emulation = world(&ctx)?.borrow().runtime.emulation.borrow().clone();
     let object = Object::new(ctx.clone())?;
     object.set("scriptingDisabled", emulation.scripting_disabled)?;
+    object.set("offline", emulation.offline)?;
     let geolocation = match emulation.geolocation {
         None => Value::new_null(ctx.clone()),
         Some(crate::protocol::GeolocationEmulation::PositionUnavailable) => {
