@@ -234,13 +234,15 @@ pub struct CookieState {
 #[derive(Clone, Default)]
 pub struct CookieJar {
     cookies: Vec<Cookie>,
+    revision: u64,
+    clean_revision: u64,
 }
 
 impl fmt::Debug for CookieJar {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CookieJar")
             .field("len", &self.cookies.len())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -318,16 +320,54 @@ impl CookieJar {
         self.admit(stored, op.now)
     }
 
+    fn mark_dirty(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    #[must_use]
+    pub fn is_dirty(&self) -> bool {
+        self.revision != self.clean_revision
+    }
+
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn mark_clean(&mut self) {
+        self.clean_revision = self.revision;
+    }
+
+    pub fn mark_clean_at(&mut self, revision: u64) {
+        if self.revision == revision {
+            self.clean_revision = revision;
+        }
+    }
+
     // https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-storage-model
     fn admit(&mut self, cookie: Cookie, now: SystemTime) -> bool {
         if !valid_cookie(&cookie) {
             return false;
         }
         let key = cookie.key();
-        self.cookies.retain(|old| old.key() != key);
-        if cookie.expiry.is_none_or(|exp| exp > now) {
+        let mut removed_persistent = false;
+        self.cookies.retain(|old| {
+            let keep = old.key() != key;
+            if !keep && old.expiry.is_some() {
+                removed_persistent = true;
+            }
+            keep
+        });
+        let added_persistent = if cookie.expiry.is_none_or(|exp| exp > now) {
+            let persistent = cookie.expiry.is_some();
             self.cookies.push(cookie);
             self.evict_excess();
+            persistent
+        } else {
+            false
+        };
+        if removed_persistent || added_persistent {
+            self.mark_dirty();
         }
         true
     }
@@ -347,8 +387,15 @@ impl CookieJar {
             .filter(|(_, cookie)| cookie.matches(&host, path, op, trustworthy))
             .map(|(i, _)| i)
             .collect();
+        let mut touched_persistent = false;
         for &i in &matched {
             self.cookies[i].last_access = op.now;
+            if self.cookies[i].expiry.is_some() {
+                touched_persistent = true;
+            }
+        }
+        if touched_persistent {
+            self.mark_dirty();
         }
         matched.sort_by(|&a, &b| {
             let left = &self.cookies[a];
@@ -408,23 +455,36 @@ impl CookieJar {
 
     // https://w3c.github.io/webdriver/#delete-all-cookies
     pub fn clear(&mut self) {
+        if self.cookies.iter().any(|cookie| cookie.expiry.is_some()) {
+            self.mark_dirty();
+        }
         self.cookies.clear();
     }
 
     fn evict_expired(&mut self, now: SystemTime) {
+        let before = self.cookies.len();
         self.cookies
             .retain(|cookie| cookie.expiry.is_none_or(|exp| exp > now));
+        if self.cookies.len() != before {
+            self.mark_dirty();
+        }
     }
 
     fn evict_excess(&mut self) {
         while let Some(domain) = over_quota_domain(&self.cookies) {
-            if !evict_one(&mut self.cookies, Some(&domain)) {
+            let Some(evicted) = evict_one(&mut self.cookies, Some(&domain)) else {
                 break;
+            };
+            if evicted.expiry.is_some() {
+                self.mark_dirty();
             }
         }
         while self.cookies.len() > MAX_COOKIES {
-            if !evict_one(&mut self.cookies, None) {
+            let Some(evicted) = evict_one(&mut self.cookies, None) else {
                 break;
+            };
+            if evicted.expiry.is_some() {
+                self.mark_dirty();
             }
         }
     }
@@ -458,7 +518,17 @@ impl CookieJar {
     pub fn delete_matching(&mut self, filter: &CookieFilter, now: SystemTime) -> usize {
         self.evict_expired(now);
         let before = self.cookies.len();
-        self.cookies.retain(|cookie| !filter.matches(cookie));
+        let mut removed_persistent = false;
+        self.cookies.retain(|cookie| {
+            let keep = !filter.matches(cookie);
+            if !keep && cookie.expiry.is_some() {
+                removed_persistent = true;
+            }
+            keep
+        });
+        if removed_persistent {
+            self.mark_dirty();
+        }
         before.saturating_sub(self.cookies.len())
     }
 
@@ -472,11 +542,19 @@ impl CookieJar {
         let path = op.url.path();
         let trustworthy = secure_context::is_potentially_trustworthy(op.url);
         let before = self.cookies.len();
+        let mut removed_persistent = false;
         self.cookies.retain(|cookie| {
             let matches_url = cookie.matches(&host, path, op, trustworthy);
             let matches_name = name.is_none_or(|target| cookie.name == target);
-            !(matches_url && matches_name)
+            let keep = !(matches_url && matches_name);
+            if !keep && cookie.expiry.is_some() {
+                removed_persistent = true;
+            }
+            keep
         });
+        if removed_persistent {
+            self.mark_dirty();
+        }
         before.saturating_sub(self.cookies.len())
     }
 
@@ -491,13 +569,26 @@ impl CookieJar {
 
     pub fn restore(&mut self, records: Vec<Cookie>, now: SystemTime) {
         self.evict_expired(now);
+        let mut changed_persistent = false;
         for record in records {
             let Some(stored) = self.sanitize(record, now) else {
                 continue;
             };
             let key = stored.key();
-            self.cookies.retain(|old| old.key() != key);
+            self.cookies.retain(|old| {
+                let keep = old.key() != key;
+                if !keep && old.expiry.is_some() {
+                    changed_persistent = true;
+                }
+                keep
+            });
+            if stored.expiry.is_some() {
+                changed_persistent = true;
+            }
             self.cookies.push(stored);
+        }
+        if changed_persistent {
+            self.mark_dirty();
         }
         self.evict_excess();
     }
@@ -864,7 +955,7 @@ fn over_quota_domain(cookies: &[Cookie]) -> Option<String> {
     None
 }
 
-fn evict_one(cookies: &mut Vec<Cookie>, domain: Option<&str>) -> bool {
+fn evict_one(cookies: &mut Vec<Cookie>, domain: Option<&str>) -> Option<Cookie> {
     let victim = cookies
         .iter()
         .enumerate()
@@ -884,12 +975,7 @@ fn evict_one(cookies: &mut Vec<Cookie>, domain: Option<&str>) -> bool {
             }
         })
         .map(|(i, _)| i);
-    if let Some(i) = victim {
-        cookies.remove(i);
-        true
-    } else {
-        false
-    }
+    victim.map(|i| cookies.remove(i))
 }
 
 fn parse_set_cookie(input: &str) -> Option<CookieWrite> {
@@ -2860,5 +2946,42 @@ mod tests {
         assert!(!jar.store("__Host-a=1; Secure; Path=", &op));
         assert!(!jar.store("__Host-a=1; Secure; Path", &op));
         assert!(jar.store("__Host-a=1; Secure; Path=/", &op));
+    }
+
+    #[test]
+    fn dirty_tracking_follows_persistent_cookie_mutations_and_revisions() {
+        let mut jar = CookieJar::default();
+        let page = url("https://example.com/");
+        assert!(!jar.is_dirty());
+
+        assert!(jar.store("session=1", &http(&page, at(NOW))));
+        assert!(!jar.is_dirty());
+
+        assert!(jar.store("persist=1; Max-Age=60", &http(&page, at(NOW))));
+        assert!(jar.is_dirty());
+
+        let saved_rev = jar.revision();
+        assert!(jar.store("persist=2; Max-Age=60", &http(&page, at(NOW + 1))));
+        jar.mark_clean_at(saved_rev);
+        assert!(jar.is_dirty());
+
+        let latest_rev = jar.revision();
+        jar.mark_clean_at(latest_rev);
+        assert!(!jar.is_dirty());
+
+        let _ = jar.cookie_header_and_touch(&http(&page, at(NOW + 2)));
+        assert!(jar.is_dirty());
+        jar.mark_clean();
+        assert!(!jar.is_dirty());
+
+        assert_eq!(
+            jar.delete_for_url(&http(&page, at(NOW + 3)), Some("persist")),
+            1
+        );
+        assert!(jar.is_dirty());
+        jar.mark_clean();
+
+        jar.clear();
+        assert!(!jar.is_dirty());
     }
 }

@@ -3001,8 +3001,6 @@ fn console_api_type(level: ConsoleLevel) -> protocol::runtime::ConsoleApiCalledT
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
     use browser::{
         Browser, BrowserConfig, BrowserOptions, Profile, ProfilePersistence, PromptBehavior,
         RendererCallPolicy, TransportConfig,
@@ -3011,31 +3009,21 @@ mod tests {
     use super::*;
     use crate::debugger::NoFiles;
 
-    static TEST_DIR: AtomicU64 = AtomicU64::new(1);
-
-    fn test_browser() -> (Browser, std::path::PathBuf) {
-        let data_home = std::env::temp_dir().join(format!(
-            "tinybrowser-cdp-test-{}-{}",
-            std::process::id(),
-            TEST_DIR.fetch_add(1, Ordering::Relaxed)
-        ));
-        let browser = Browser::new(BrowserOptions {
+    fn test_browser() -> Browser {
+        Browser::new(BrowserOptions {
             config: BrowserConfig {
                 profile: Profile::default(),
                 network: net::AgentOptions::default(),
                 renderer_call_policy: RendererCallPolicy::default(),
                 ..BrowserConfig::default()
             },
-            persistence: ProfilePersistence::File {
-                data_home: data_home.clone(),
-            },
+            persistence: ProfilePersistence::Memory,
             transport: TransportConfig::Native(net::NativeOptions::default()),
             carrier: Arc::new(browser::EmbeddedCarrier::new()),
             permission_request: None,
             extension_test: false,
         })
-        .expect("test browser");
-        (browser, data_home)
+        .expect("test browser")
     }
 
     fn test_session(browser: &Browser) -> Session {
@@ -3072,7 +3060,7 @@ mod tests {
     // https://w3c.github.io/webdriver/#dfn-handle-any-user-prompts
     #[tokio::test]
     async fn an_auto_handled_prompt_publishes_no_opened_event() {
-        let (browser, data_home) = test_browser();
+        let browser = test_browser();
         let mut session = test_session(&browser);
         for handler in [PromptBehavior::Accept, PromptBehavior::Dismiss] {
             session.start_prompt_job(prompt_opened(handler, false));
@@ -3082,13 +3070,12 @@ mod tests {
             );
         }
         browser.close().await.expect("close");
-        let _ = std::fs::remove_dir_all(data_home);
     }
 
     // https://w3c.github.io/webdriver/#dfn-handle-any-user-prompts
     #[tokio::test]
     async fn a_held_prompt_publishes_the_opened_event() {
-        let (browser, data_home) = test_browser();
+        let browser = test_browser();
         let mut session = test_session(&browser);
         for (handler, held) in [
             (PromptBehavior::Accept, true),
@@ -3105,12 +3092,11 @@ mod tests {
             );
         }
         browser.close().await.expect("close");
-        let _ = std::fs::remove_dir_all(data_home);
     }
 
     #[tokio::test]
     async fn unknown_method_reports_exact_method_not_found() {
-        let (browser, data_home) = test_browser();
+        let browser = test_browser();
         let mut session = test_session(&browser);
 
         let reply = session
@@ -3127,12 +3113,11 @@ mod tests {
         );
 
         browser.close().await.expect("close");
-        let _ = std::fs::remove_dir_all(data_home);
     }
 
     #[tokio::test]
     async fn service_worker_bypass_requires_a_page_and_a_boolean() {
-        let (browser, data_home) = test_browser();
+        let browser = test_browser();
         let mut session = test_session(&browser);
         let mut request = json!({
             "id": 1,
@@ -3174,12 +3159,11 @@ mod tests {
         }
 
         browser.close().await.expect("close");
-        let _ = std::fs::remove_dir_all(data_home);
     }
 
     #[tokio::test]
     async fn page_params_are_parsed_at_the_boundary() {
-        let (browser, data_home) = test_browser();
+        let browser = test_browser();
         let mut session = test_session(&browser);
         let tab = browser
             .handle()
@@ -3256,12 +3240,11 @@ mod tests {
         );
 
         browser.close().await.expect("close");
-        let _ = std::fs::remove_dir_all(data_home);
     }
 
     #[tokio::test]
     async fn browser_close_returns_the_close_flow_after_its_reply() {
-        let (browser, data_home) = test_browser();
+        let browser = test_browser();
         let mut session = test_session(&browser);
 
         let reply = session
@@ -3270,12 +3253,11 @@ mod tests {
 
         assert_eq!(reply.flow, Flow::CloseBrowser);
         assert_eq!(single(reply.messages), json!({"id": 9, "result": {}}));
-        let _ = std::fs::remove_dir_all(data_home);
     }
 
     #[tokio::test]
     async fn console_event_precedes_key_press_and_evaluate_replies() {
-        let (browser, data_home) = test_browser();
+        let browser = test_browser();
         let mut session = test_session(&browser);
         let tab = browser
             .handle()
@@ -3361,12 +3343,11 @@ mod tests {
         );
 
         browser.close().await.expect("close");
-        let _ = std::fs::remove_dir_all(data_home);
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn an_orphaned_evaluation_fails_immediately_when_the_document_is_replaced() {
-        let (browser, data_home) = test_browser();
+        let browser = test_browser();
         let mut session = test_session(&browser);
         let tab = browser
             .handle()
@@ -3420,13 +3401,12 @@ mod tests {
         );
 
         browser.close().await.expect("close");
-        let _ = std::fs::remove_dir_all(data_home);
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-callFunctionOn — Chrome replies with the result of an evaluation that settled before the navigation it started, even though the old document is already gone.
     #[tokio::test(flavor = "current_thread")]
     async fn a_settled_evaluation_survives_the_navigation_that_it_caused() {
-        let (browser, data_home) = test_browser();
+        let browser = test_browser();
         let mut session = test_session(&browser);
         let tab = browser
             .handle()
@@ -3510,13 +3490,12 @@ mod tests {
         );
 
         browser.close().await.expect("close");
-        let _ = std::fs::remove_dir_all(data_home);
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-evaluate — a synchronous evaluation that triggers reload must deliver its reply before Runtime.executionContextsCleared.
     #[tokio::test(flavor = "current_thread")]
     async fn a_synchronous_evaluation_reply_precedes_the_reload_it_triggers() {
-        let (browser, data_home) = test_browser();
+        let browser = test_browser();
         let mut session = test_session(&browser);
         let tab = browser
             .handle()
@@ -3586,7 +3565,6 @@ mod tests {
         );
 
         browser.close().await.expect("close");
-        let _ = std::fs::remove_dir_all(data_home);
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — a same-site navigation started in the renderer after a streamed browser navigation must still report Page.frameNavigated.
@@ -3597,7 +3575,7 @@ mod tests {
             ("/next.html", "text/html", b"<!doctype html><p>next</p>"),
         ])
         .await;
-        let (browser, data_home) = test_browser();
+        let browser = test_browser();
         let mut session = test_session(&browser);
         let tab = browser
             .handle()
@@ -3657,7 +3635,6 @@ mod tests {
         }
 
         browser.close().await.expect("close");
-        let _ = std::fs::remove_dir_all(data_home);
     }
 
     fn png_size(data: &[u8]) -> (u32, u32) {
@@ -3758,15 +3735,13 @@ mod tests {
         run_script(tab, &source).await;
     }
 
-    async fn open_screencast_tab() -> (Browser, std::path::PathBuf, Session, TabHandle, String) {
+    async fn open_screencast_tab() -> (Browser, Session, TabHandle, String) {
         open_screencast_tab_with("<!doctype html><body style=\"margin:0\"><p>initial</p></body>")
             .await
     }
 
-    async fn open_screencast_tab_with(
-        html: &str,
-    ) -> (Browser, std::path::PathBuf, Session, TabHandle, String) {
-        let (browser, data_home) = test_browser();
+    async fn open_screencast_tab_with(html: &str) -> (Browser, Session, TabHandle, String) {
+        let browser = test_browser();
         let mut session = test_session(&browser);
         let tab = browser
             .handle()
@@ -3775,7 +3750,7 @@ mod tests {
             .expect("tab");
         tab.load_html(html).await.expect("load html");
         let session_id = session.mint(Target::Page(tab.clone()));
-        (browser, data_home, session, tab, session_id)
+        (browser, session, tab, session_id)
     }
 
     async fn run_script(tab: &TabHandle, source: &str) {
@@ -3830,7 +3805,7 @@ mod tests {
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
     #[tokio::test]
     async fn screencast_sends_the_first_frame_with_chromium_metadata() {
-        let (browser, data_home, mut session, tab, session_id) = open_screencast_tab().await;
+        let (browser, mut session, tab, session_id) = open_screencast_tab().await;
         let mut pending = Pending::default();
         let viewport = tab.viewport().await.expect("viewport");
 
@@ -3863,13 +3838,12 @@ mod tests {
         assert!(frame["params"]["sessionId"].as_u64().is_some());
 
         browser.close().await.expect("close");
-        let _ = std::fs::remove_dir_all(data_home);
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast — a static page never repaints, so it never produces another frame.
     #[tokio::test]
     async fn screencast_stays_quiet_until_a_repaint_changes_pixels() {
-        let (browser, data_home, mut session, tab, session_id) = open_screencast_tab().await;
+        let (browser, mut session, tab, session_id) = open_screencast_tab().await;
         let mut pending = Pending::default();
         drop(
             command(
@@ -3908,13 +3882,12 @@ mod tests {
         assert_no_screencast_frame(&mut session, &mut pending, Duration::from_millis(300)).await;
 
         browser.close().await.expect("close");
-        let _ = std::fs::remove_dir_all(data_home);
     }
 
     // https://drafts.csswg.org/css-backgrounds-3/#background-color — a colour-only change runs no layout pass, so the frame has to come from the paint generation the style resolve bumps.
     #[tokio::test]
     async fn screencast_sends_a_frame_for_a_color_only_change() {
-        let (browser, data_home, mut session, tab, session_id) = open_screencast_tab().await;
+        let (browser, mut session, tab, session_id) = open_screencast_tab().await;
         let mut pending = Pending::default();
         let (first, _) = start_and_ack_first_frame(&mut session, &mut pending, &session_id).await;
 
@@ -3927,13 +3900,12 @@ mod tests {
         );
 
         browser.close().await.expect("close");
-        let _ = std::fs::remove_dir_all(data_home);
     }
 
     // https://html.spec.whatwg.org/multipage/canvas.html#drawing-rectangles-to-the-canvas — a canvas draw changes no style or layout, so the canvas generation is the only paint damage.
     #[tokio::test]
     async fn screencast_sends_a_frame_for_a_canvas_draw() {
-        let (browser, data_home, mut session, tab, session_id) = open_screencast_tab_with(
+        let (browser, mut session, tab, session_id) = open_screencast_tab_with(
             "<!doctype html><body style=\"margin:0\"><canvas id=c width=64 height=64></canvas>",
         )
         .await;
@@ -3957,13 +3929,12 @@ mod tests {
         );
 
         browser.close().await.expect("close");
-        let _ = std::fs::remove_dir_all(data_home);
     }
 
     // https://drafts.csswg.org/css-animations-1/#events — an animation tick repaints without any DOM mutation.
     #[tokio::test]
     async fn screencast_sends_a_frame_for_an_animation_tick() {
-        let (browser, data_home, mut session, _tab, session_id) = open_screencast_tab_with(
+        let (browser, mut session, _tab, session_id) = open_screencast_tab_with(
             "<!doctype html><body style=\"margin:0\"><style>\
              @keyframes move { from { transform: translateX(0) } to { transform: translateX(400px) } }\
              #box { width: 100px; height: 100px; background: #123456; animation: move 10s linear }\
@@ -3981,13 +3952,12 @@ mod tests {
         );
 
         browser.close().await.expect("close");
-        let _ = std::fs::remove_dir_all(data_home);
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-screencastFrameAck — one frame in flight, and repaints during the wait coalesce into one next frame.
     #[tokio::test]
     async fn screencast_coalesces_damage_while_a_frame_is_unacknowledged() {
-        let (browser, data_home, mut session, tab, session_id) = open_screencast_tab().await;
+        let (browser, mut session, tab, session_id) = open_screencast_tab().await;
         let mut pending = Pending::default();
         drop(
             command(
@@ -4023,13 +3993,12 @@ mod tests {
         assert_no_screencast_frame(&mut session, &mut pending, Duration::from_millis(300)).await;
 
         browser.close().await.expect("close");
-        let _ = std::fs::remove_dir_all(data_home);
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast
     #[tokio::test]
     async fn screencast_rejects_options_it_cannot_honour() {
-        let (browser, data_home, mut session, _tab, session_id) = open_screencast_tab().await;
+        let (browser, mut session, _tab, session_id) = open_screencast_tab().await;
         let mut pending = Pending::default();
 
         let frames_in_flight = command(
@@ -4073,13 +4042,12 @@ mod tests {
         assert_eq!(single_flight["result"], json!({}), "{single_flight}");
 
         browser.close().await.expect("close");
-        let _ = std::fs::remove_dir_all(data_home);
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast — maxWidth/maxHeight bound the encoded frame and keep the surface aspect ratio.
     #[tokio::test]
     async fn screencast_downscales_to_the_requested_maximum() {
-        let (browser, data_home, mut session, _tab, session_id) = open_screencast_tab().await;
+        let (browser, mut session, _tab, session_id) = open_screencast_tab().await;
         let mut pending = Pending::default();
         drop(
             command(
@@ -4106,13 +4074,12 @@ mod tests {
         );
 
         browser.close().await.expect("close");
-        let _ = std::fs::remove_dir_all(data_home);
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-stopScreencast
     #[tokio::test]
     async fn stop_screencast_ends_the_stream() {
-        let (browser, data_home, mut session, tab, session_id) = open_screencast_tab().await;
+        let (browser, mut session, tab, session_id) = open_screencast_tab().await;
         let mut pending = Pending::default();
         drop(
             command(
@@ -4142,13 +4109,12 @@ mod tests {
         assert_no_screencast_frame(&mut session, &mut pending, Duration::from_millis(300)).await;
 
         browser.close().await.expect("close");
-        let _ = std::fs::remove_dir_all(data_home);
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-disable — Chromium's PageHandler::Disable stops an active screencast.
     #[tokio::test]
     async fn page_disable_stops_an_active_screencast() {
-        let (browser, data_home, mut session, tab, session_id) = open_screencast_tab().await;
+        let (browser, mut session, tab, session_id) = open_screencast_tab().await;
         let mut pending = Pending::default();
         drop(
             command(
@@ -4178,13 +4144,12 @@ mod tests {
         assert_no_screencast_frame(&mut session, &mut pending, Duration::from_millis(300)).await;
 
         browser.close().await.expect("close");
-        let _ = std::fs::remove_dir_all(data_home);
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-detachFromTarget — a detached session leaves no renderer painting.
     #[tokio::test]
     async fn detach_from_target_stops_the_screencast() {
-        let (browser, data_home, mut session, tab, session_id) = open_screencast_tab().await;
+        let (browser, mut session, tab, session_id) = open_screencast_tab().await;
         let mut pending = Pending::default();
         drop(
             command(
@@ -4214,7 +4179,6 @@ mod tests {
         assert_no_screencast_frame(&mut session, &mut pending, Duration::from_millis(300)).await;
 
         browser.close().await.expect("close");
-        let _ = std::fs::remove_dir_all(data_home);
     }
 
     const COVERAGE_PAGE: &str = "<!doctype html><html><head><style>body{color:red}</style></head>\
@@ -4309,7 +4273,6 @@ mod tests {
     struct TestPage {
         origin: String,
         browser: Browser,
-        data_home: std::path::PathBuf,
         session: Session,
         tab: TabHandle,
         session_id: String,
@@ -4328,7 +4291,7 @@ mod tests {
                 ("/pixel.gif", "image/gif", ONE_PIXEL_GIF),
             ])
             .await;
-            let (browser, data_home) = test_browser();
+            let browser = test_browser();
             let mut session = test_session(&browser);
             let tab = browser
                 .handle()
@@ -4342,7 +4305,6 @@ mod tests {
             let mut page = Self {
                 origin,
                 browser,
-                data_home,
                 session,
                 tab,
                 session_id,
@@ -4400,7 +4362,6 @@ mod tests {
 
         async fn close(self) {
             self.browser.close().await.expect("close");
-            let _ = std::fs::remove_dir_all(self.data_home);
         }
     }
 
@@ -4570,7 +4531,7 @@ mod tests {
     // https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-finish-loading — the initial about:blank document fires no load, so materializing it with load_html reports no document progress until a real navigation commits
     #[tokio::test]
     async fn the_initial_about_blank_document_fires_no_load() {
-        let (browser, data_home) = test_browser();
+        let browser = test_browser();
         let tab = browser
             .handle()
             .create_tab(&UserContextId::default_context())
@@ -4598,7 +4559,6 @@ mod tests {
             }
         }
         browser.close().await.expect("close");
-        let _ = std::fs::remove_dir_all(data_home);
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#type-Frame — every frame reports its registry, secure context and gated features

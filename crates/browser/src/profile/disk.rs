@@ -178,6 +178,7 @@ impl ProfileStore {
             .and_then(|text| parse_cookies(text).ok());
         if let Some(records) = records {
             cookies.import(records);
+            cookies.mark_clean();
             return Ok(());
         }
         let stamp = SystemTime::now()
@@ -193,9 +194,14 @@ impl ProfileStore {
 
     pub(crate) fn save_cookies(&self, cookies: &CookieStore) -> io::Result<()> {
         let _disk = self.lock_disk();
-        let encoded = encode_cookies(&cookies.export());
+        let Some((records, revision)) = cookies.export_dirty() else {
+            return Ok(());
+        };
+        let encoded = encode_cookies(&records);
         let seq = COOKIE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        private_fs::write_atomically(self.root(), "cookies", seq, &encoded)
+        private_fs::write_atomically(self.root(), "cookies", seq, &encoded)?;
+        cookies.mark_clean_at(revision);
+        Ok(())
     }
 
     fn lock_disk(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -1170,5 +1176,29 @@ mod tests {
             "{}",
             names[0].to_string_lossy()
         );
+    }
+
+    #[test]
+    fn clean_cookie_store_skips_disk_write_until_mutated() {
+        let temp = TempDir::new("profile-cookies-dirty");
+        let store = store(&temp);
+        let cookies = CookieStore::new(rt::Clock::default());
+        let cookies_file = store.root().join("cookies");
+
+        store.save_cookies(&cookies).expect("clean save");
+        assert!(!cookies_file.exists());
+
+        let page = url::Url::parse("https://example.com/").expect("url");
+        assert!(cookies.add_cookie("persist=1; Max-Age=60", &page));
+        store.save_cookies(&cookies).expect("dirty save");
+        assert!(cookies_file.exists());
+
+        let reloaded = CookieStore::new(rt::Clock::default());
+        store.load_cookies(&reloaded).expect("load");
+        fs::remove_file(&cookies_file).expect("remove");
+        store
+            .save_cookies(&reloaded)
+            .expect("clean save after load");
+        assert!(!cookies_file.exists());
     }
 }

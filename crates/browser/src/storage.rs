@@ -308,8 +308,21 @@ impl CookieStore {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn export(&self) -> Vec<Cookie> {
-        self.lock().snapshot()
+    pub(crate) fn export_dirty(&self) -> Option<(Vec<Cookie>, u64)> {
+        let jar = self.lock();
+        if !jar.is_dirty() {
+            return None;
+        }
+        Some((jar.snapshot(), jar.revision()))
+    }
+
+    pub(crate) fn mark_clean(&self) {
+        self.lock().mark_clean();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn mark_clean_at(&self, revision: u64) {
+        self.lock().mark_clean_at(revision);
     }
 
     pub(crate) fn can_restore(&self, records: &[Cookie]) -> bool {
