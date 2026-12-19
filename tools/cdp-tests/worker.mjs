@@ -56,27 +56,30 @@ function errorResult(input, error) {
 }
 
 async function execute(input) {
+  const startedAt = Date.now();
   let daemon;
   let fixture;
   let result;
   try {
     fixture = await startFixtureServer(input.corpus.root);
     daemon = await startDaemon(input.binary, "tinybrowser-cdp-");
+    const webSocketURL = await browserWebSocket(daemon.origin);
     const directoryURL = new URL(`inspector-protocol/${dirname(input.testPath)}/`, `${fixture.origin}/`);
     const testURL = new URL(`inspector-protocol/${input.testPath}`, `${fixture.origin}/`).href;
+    const protocolTimeout = Math.max(100, input.protocolTimeout - (Date.now() - startedAt));
     const harnessResult = await runInspectorTest({
       blankURL: new URL("inspector-protocol/resources/inspector-protocol-page.html", `${fixture.origin}/`).href,
       corpusRoot: input.corpus.root,
       fixtureOrigin: fixture.origin,
-      protocolTimeout: input.protocolTimeout,
+      protocolTimeout,
       stopOnUnsupported: input.all,
       targetBaseURL: directoryURL.href,
       testBaseURL: directoryURL.href,
       testFile: input.testFile,
       testURL,
-      webSocketURL: await browserWebSocket(daemon.origin),
+      webSocketURL,
     });
-    const actual = canonicalOutput(harnessResult.output);
+    const actual = canonicalOutput(harnessResult.output.replaceAll(fixture.origin, "http://127.0.0.1:8000"));
     const expected = canonicalOutput(readFileSync(input.expectedFile, "utf8"));
     if (actual === expected) {
       result = { id: input.id, status: "PASS" };

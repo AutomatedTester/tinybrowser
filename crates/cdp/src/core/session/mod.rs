@@ -2641,7 +2641,7 @@ fn network_request(
         url,
         url_fragment: None,
         method,
-        headers: header_object(headers),
+        headers: request_header_object(headers),
         post_data: None,
         has_post_data: None,
         post_data_entries: None,
@@ -2731,6 +2731,31 @@ fn navigation_timing(request_time: f64) -> protocol::network::ResourceTiming {
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-Headers
+fn canonical_request_header_name(name: &str) -> String {
+    // https://chromium.googlesource.com/chromium/src/+/main:third_party/blink/renderer/core/inspector/inspector_network_agent.cc — Blink reports standard HTTP/1.1 request header names in Title-Case (e.g. `User-Agent`, `Accept-Language`)
+    match name {
+        "user-agent" => "User-Agent".to_owned(),
+        "accept" => "Accept".to_owned(),
+        "accept-language" => "Accept-Language".to_owned(),
+        "accept-encoding" => "Accept-Encoding".to_owned(),
+        "authorization" => "Authorization".to_owned(),
+        "content-length" => "Content-Length".to_owned(),
+        "content-type" => "Content-Type".to_owned(),
+        "cookie" => "Cookie".to_owned(),
+        "origin" => "Origin".to_owned(),
+        "referer" => "Referer".to_owned(),
+        "upgrade-insecure-requests" => "Upgrade-Insecure-Requests".to_owned(),
+        _ => name.to_owned(),
+    }
+}
+
+fn request_header_object(headers: Vec<(String, String)>) -> protocol::network::Headers {
+    headers
+        .into_iter()
+        .map(|(name, value)| (canonical_request_header_name(&name), Value::String(value)))
+        .collect()
+}
+
 fn header_object(headers: Vec<(String, String)>) -> protocol::network::Headers {
     headers
         .into_iter()
