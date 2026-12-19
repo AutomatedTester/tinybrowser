@@ -109,10 +109,11 @@ impl Engine {
         );
         let provider = SubDocuments { frame, scenes };
         let mut scene = Scene::new();
+        let visual_zoom = scale / parsed.document.base.viewport().scale_f64();
         blitz_paint::paint_scene_with_sub_documents(
             &mut scene,
             &mut parsed.document.base,
-            scale,
+            visual_zoom,
             width,
             height,
             0,

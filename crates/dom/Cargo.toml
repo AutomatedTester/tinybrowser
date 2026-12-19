@@ -9,7 +9,7 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
-blitz-dom = { version = "=0.3.0-beta.6", default-features = false, features = [
+blitz-dom = { version = "=0.3.0-beta.8", default-features = false, features = [
     "svg",
     "woff",
     "accessibility",
@@ -19,8 +19,8 @@ blitz-dom = { version = "=0.3.0-beta.6", default-features = false, features = [
     "floats",
     "writing-mode",
 ] }
-blitz-html = "=0.3.0-beta.6"
-blitz-traits = "=0.3.0-beta.6"
+blitz-html = "=0.3.0-beta.8"
+blitz-traits = "=0.3.0-beta.8"
 encoding_rs = "0.8"
 extensions = { workspace = true }
 html5ever = { workspace = true }
@@ -34,8 +34,8 @@ parley = { version = "0.14", default-features = false, features = ["libm"] }
 rt = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 service-workers = { workspace = true }
-style = { package = "stylo", version = "0.25.0" }
-style_traits = { package = "stylo_traits", version = "0.25.0" }
+style = { package = "stylo", version = "0.26.0" }
+style_traits = { package = "stylo_traits", version = "0.26.0" }
 url = { version = "2", features = ["serde"] }
 webstorage = { workspace = true }
 

@@ -34,7 +34,7 @@ pub(crate) fn resolve_until_settled(
         if !base.has_changes() && !first_animation_sample {
             break;
         }
-        base.resolve(animation_seconds);
+        base.resolve_frame(base.time_origin() + std::time::Duration::from_secs_f64(animation_seconds.max(0.0)));
         passes += 1;
         if !base.has_changes() {
             break;
@@ -78,10 +78,11 @@ impl ScenePainter {
     ) -> Result<RgbaImage, RenderError> {
         check_dims(width, height)?;
         self.painter.resize(width, height);
+        let visual_zoom = scale / base.viewport().scale_f64();
         blitz_paint::paint_scene_with_sub_documents(
             &mut self.painter,
             base,
-            scale,
+            visual_zoom,
             width,
             height,
             0,
@@ -375,7 +376,7 @@ impl<P: PaintScene> PaintScene for CullingScene<P> {
         &'s mut self,
         font: &'a FontData,
         font_size: f32,
-        hint: bool,
+        hint: anyrender::GlyphPixelSnap,
         normalized_coords: &'a [NormalizedCoord],
         embolden: Vec2,
         style: impl Into<StyleRef<'a>>,
@@ -437,7 +438,7 @@ pub(crate) fn render_html(html: &str, width: u32, height: u32) -> Result<RgbaIma
     };
     let document = blitz_html::HtmlDocument::from_html(html, config);
     let mut base: blitz_dom::BaseDocument = document.into();
-    base.resolve(0.0);
+    base.resolve_at_time_origin();
     paint(&mut base, width, height, 1.0, false)
 }
 
@@ -592,7 +593,7 @@ mod tests {
             "the linked stylesheet frame",
             Duration::from_secs(10),
             || {
-                base.resolve(0.0);
+                base.resolve_at_time_origin();
                 base.handle_messages();
                 while let Ok((fetch, handler)) = rx.try_recv() {
                     let mut stream =
@@ -640,7 +641,7 @@ mod tests {
         };
         let document = blitz_html::HtmlDocument::from_html(html, config);
         let mut base: blitz_dom::BaseDocument = document.into();
-        base.resolve(0.0);
+        base.resolve_at_time_origin();
         let fresh = paint(&mut base, 120, 80, 1.0, false).expect("fresh render");
         let mut reused = super::ScenePainter::new();
         let first = reused.paint(&mut base, 120, 80, 1.0, false).expect("first");
@@ -736,7 +737,7 @@ mod tests {
             &'s mut self,
             _font: &'a FontData,
             _font_size: f32,
-            _hint: bool,
+            _hint: anyrender::GlyphPixelSnap,
             _normalized_coords: &'a [NormalizedCoord],
             _embolden: Vec2,
             _style: impl Into<StyleRef<'a>>,

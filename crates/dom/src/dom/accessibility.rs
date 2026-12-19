@@ -1626,7 +1626,7 @@ mod tests {
 
     fn document(html: &str) -> Parsed {
         let mut parsed = crate::parse_html(html, blitz_dom::DocumentConfig::default());
-        parsed.document.base.resolve(0.0);
+        parsed.document.base.resolve_at_time_origin();
         parsed
     }
 
@@ -1851,7 +1851,7 @@ mod tests {
             mutator.append_children(span, &[text]);
             mutator.append_children(shadow, &[span]);
         }
-        parsed.document.base.resolve(0.0);
+        parsed.document.base.resolve_at_time_origin();
         let nodes = ax_nodes(&mut parsed);
         let texts: Vec<&str> = nodes
             .iter()
