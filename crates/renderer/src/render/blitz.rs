@@ -34,7 +34,9 @@ pub(crate) fn resolve_until_settled(
         if !base.has_changes() && !first_animation_sample {
             break;
         }
-        base.resolve_frame(base.time_origin() + std::time::Duration::from_secs_f64(animation_seconds.max(0.0)));
+        base.resolve_frame(
+            base.time_origin() + std::time::Duration::from_secs_f64(animation_seconds.max(0.0)),
+        );
         passes += 1;
         if !base.has_changes() {
             break;
