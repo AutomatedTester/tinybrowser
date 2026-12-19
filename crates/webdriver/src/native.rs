@@ -92,7 +92,13 @@ impl ExtensionSources for NativeExtensions {
     fn read_directory(&self, path: String) -> ExtensionSourceFuture {
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
-                browser::read_unpacked_extension(std::path::Path::new(&path))
+                let directory = std::path::Path::new(&path);
+                if !directory.exists() {
+                    return Err(ExtensionSourceError::Missing(format!(
+                        "extension path {path:?} does not exist"
+                    )));
+                }
+                browser::read_unpacked_extension(directory)
                     .map_err(|error| ExtensionSourceError::Failed(error.to_string()))
             })
             .await
@@ -105,8 +111,15 @@ impl ExtensionSources for NativeExtensions {
     fn read_archive(&self, path: String) -> ExtensionSourceFuture {
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
-                let bytes = std::fs::read(&path)
-                    .map_err(|error| ExtensionSourceError::Failed(error.to_string()))?;
+                let bytes = std::fs::read(&path).map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::NotFound {
+                        ExtensionSourceError::Missing(format!(
+                            "extension archive {path:?}: {error}"
+                        ))
+                    } else {
+                        ExtensionSourceError::Failed(error.to_string())
+                    }
+                })?;
                 Ok(browser::ExtensionInstallSource::Archive { bytes })
             })
             .await

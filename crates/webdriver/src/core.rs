@@ -31,6 +31,8 @@ pub type ExtensionSourceFuture = Pin<
 #[derive(Debug)]
 pub enum ExtensionSourceError {
     Unsupported(String),
+    // https://w3c.github.io/webdriver-bidi/#locate-an-entry
+    Missing(String),
     Failed(String),
 }
 

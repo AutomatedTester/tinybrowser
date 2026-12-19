@@ -3408,11 +3408,7 @@ fn bidi_web_extension_reads_a_path_and_rejects_bad_base64() {
             json!({"extensionData": {"type": "base64", "value": "not base64!"}}),
         )
         .await;
-        assert_eq!(
-            invalid["error"],
-            json!("invalid web extension"),
-            "{invalid}"
-        );
+        assert_eq!(invalid["error"], json!("unknown error"), "{invalid}");
 
         let from_path = bidi_call(
             &mut socket,

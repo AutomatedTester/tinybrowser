@@ -89,8 +89,9 @@ pub(crate) async fn install(
             .await?
         }
         ExtensionData::ExtensionBase64Encoded(data) => {
+            // https://github.com/web-platform-tests/wpt/blob/master/webdriver/tests/bidi/web_extension/install/invalid.py — WPT, Chrome and Firefox answer unknown error where the spec's expand step returns null.
             decode_archive(&data.value).map_err(|error| {
-                BidiError::invalid_web_extension(format!("value is not base64: {error}"))
+                BidiError::unknown_error(format!("value is not base64: {error}"))
             })?
         }
     };
@@ -110,7 +111,7 @@ pub(crate) fn uninstall(
     params: &UninstallParameters,
 ) -> BidiResult<EmptyResult> {
     let id = ExtensionId::parse(&params.extension.0)
-        .map_err(|error| BidiError::invalid_web_extension(error.to_string()))?;
+        .map_err(|error| BidiError::no_such_web_extension(error.to_string()))?;
     state
         .browser
         .uninstall_extension(id)
@@ -350,6 +351,7 @@ async fn read(
     };
     result.map_err(|error| match error {
         ExtensionSourceError::Unsupported(message) => BidiError::unsupported_operation(message),
+        ExtensionSourceError::Missing(message) => BidiError::unknown_error(message),
         ExtensionSourceError::Failed(message) => BidiError::invalid_web_extension(message),
     })
 }
