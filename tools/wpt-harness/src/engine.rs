@@ -525,6 +525,7 @@ async fn open(tab: &TabHandle, run: &Run) -> Result<(), Failure> {
                 | TabEvent::NavigationBegan { .. }
                 | TabEvent::NavigationRequested { .. }
                 | TabEvent::NavigationResponded { .. }
+                | TabEvent::DocumentCommitted { .. }
                 | TabEvent::DocumentOpened
                 | TabEvent::Binding { .. }
                 | TabEvent::Console { .. }

@@ -237,6 +237,7 @@ impl NavigationState {
             | TabEvent::LoadStopped
             | TabEvent::NavigationRequested { .. }
             | TabEvent::NavigationResponded { .. }
+            | TabEvent::DocumentCommitted { .. }
             | TabEvent::DocumentOpened
             | TabEvent::Binding { .. }
             | TabEvent::Console { .. }

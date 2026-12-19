@@ -82,6 +82,10 @@ pub enum SameDocumentKind {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TabEvent {
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
+    DocumentCommitted {
+        url: String,
+    },
     Navigated,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
     SameDocumentNavigation {
@@ -668,6 +672,12 @@ impl TabHandle {
     #[must_use]
     pub fn content_scripts(&self, frame: FrameId) -> Vec<crate::frames::ContentScriptWorld> {
         self.tabs.content_scripts(self.id, frame)
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#child-navigable
+    #[must_use]
+    pub fn has_frame(&self, frame: FrameId) -> bool {
+        self.tabs.frame_url(self.id, frame).is_some()
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-getTargets
@@ -1442,6 +1452,13 @@ struct TabEvents {
     prompts: Arc<PromptBroker>,
 }
 
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MountCommit {
+    Navigation,
+    Silent,
+}
+
 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#creating-and-initializing-a-document-object
 // https://wicg.github.io/private-network-access/#integration-with-html
 struct PendingMount {
@@ -1643,6 +1660,7 @@ impl Tab {
                 MainSpace::Set(net::AddressSpace::Local),
                 mount,
                 None,
+                MountCommit::Silent,
             )
             .await
         {
@@ -1769,6 +1787,7 @@ impl Tab {
                 MainSpace::Set(net::AddressSpace::Local),
                 mount,
                 None,
+                MountCommit::Navigation,
             )
             .await
         {
@@ -2022,6 +2041,7 @@ impl Tab {
         space: MainSpace,
         mount: Mount,
         dnr: Option<Box<DnrDocument>>,
+        commit: MountCommit,
     ) -> Result<(), TabError> {
         let inherited = self.inherited_main_space();
         self.ensure_renderer(site).await?;
@@ -2038,6 +2058,9 @@ impl Tab {
             MainSpace::Set(space.resolve(inherited)),
             host,
         )?;
+        if commit == MountCommit::Navigation {
+            self.record_commit(url).await;
+        }
         let previous_dnr = self.network.dnr_take_tab_state();
         self.commit_dnr_document(dnr);
         let result = self
@@ -2054,6 +2077,14 @@ impl Tab {
             self.drop_renderer();
         }
         result
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationCommitted
+    async fn record_commit(&self, url: &Url) {
+        self.record_event(TabEvent::DocumentCommitted {
+            url: url.to_string(),
+        })
+        .await;
     }
 
     fn commit_dnr_document(&self, document: Option<Box<DnrDocument>>) {
@@ -2090,6 +2121,7 @@ impl Tab {
                         ..mount
                     },
                     dnr,
+                    MountCommit::Navigation,
                 )
                 .await?;
                 Ok(captured)
@@ -2110,6 +2142,7 @@ impl Tab {
                     MainSpace::Set(space.resolve(inherited)),
                     host,
                 )?;
+                self.record_commit(url).await;
                 let previous_dnr = self.network.dnr_take_tab_state();
                 self.commit_dnr_document(dnr);
                 let result = self
@@ -2346,7 +2379,8 @@ impl Tab {
         let site = Site::for_url(&url)
             .or_else(|| self.site.clone())
             .unwrap_or_else(|| Site::opaque(self.id));
-        self.mount(&site, &url, space, mount, None).await
+        self.mount(&site, &url, space, mount, None, MountCommit::Silent)
+            .await
     }
 
     // https://fetch.spec.whatwg.org/#data-url-processor
@@ -2478,7 +2512,14 @@ impl Tab {
             body,
         };
         if let Err(error) = self
-            .mount(&site, &document_url, MainSpace::Inherit, mount, None)
+            .mount(
+                &site,
+                &document_url,
+                MainSpace::Inherit,
+                mount,
+                None,
+                MountCommit::Navigation,
+            )
             .await
         {
             drop(names);
@@ -2634,6 +2675,8 @@ impl Tab {
         }
         self.document_loaded = false;
         self.navigation_failed = false;
+        let url = self.document_url.clone();
+        self.record_commit(&url).await;
         self.sync_histories().await;
         self.record_event(TabEvent::Navigated).await;
     }
@@ -3433,17 +3476,18 @@ impl Tab {
                 return;
             }
             self.history.commit_url(frame, navigable);
-            self.sync_histories().await;
             let parent = self
                 .tabs
                 .frame_parent(self.id, frame)
                 .unwrap_or(FrameId::MAIN);
+            // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationCommitted — the commit is reported before the history sync, which waits for the renderer and so for the new document's scripts.
             self.record_event(TabEvent::FrameNavigated {
                 frame,
                 parent,
                 url: url_str,
             })
             .await;
+            self.sync_histories().await;
             return;
         }
         self.main_navigation_reports.clear();

@@ -282,6 +282,15 @@ fn default_partition_key(request: &mut DialRequest, current: Option<String>) {
     }
 }
 
+// https://html.spec.whatwg.org/multipage/document-lifecycle.html#creating-and-initializing-a-document-object
+struct PendingFrameInstall {
+    head: ResponseHead,
+    body: Vec<u8>,
+    referrer: Option<Url>,
+    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-length
+    history: Option<crate::protocol::HistorySnapshot>,
+}
+
 pub(crate) struct CompletedDial {
     pub(crate) context: DialContext,
     pub(crate) outcome: DialOutcome,
@@ -592,6 +601,8 @@ pub(crate) struct Document {
     // https://drafts.csswg.org/css-fonts-4/#font-face-loading
     // https://html.spec.whatwg.org/multipage/semantics.html#the-link-element
     blitz_response_pending: bool,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — a committed frame response waits one turn so the host hears the commit before the new document's scripts run.
+    pending_frame_install: Option<Box<PendingFrameInstall>>,
     // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet
     // https://drafts.csswg.org/css-fonts-4/#font-face-rule
     subresource_bytes: SubresourceBytes,
@@ -1041,6 +1052,7 @@ impl Document {
             image_settle_rx: settle_rx,
             blitz_requests: HashMap::new(),
             blitz_response_pending: false,
+            pending_frame_install: None,
             subresource_bytes: SubresourceBytes::default(),
             style_policies: HashMap::new(),
             frame,
@@ -1325,7 +1337,7 @@ impl Document {
 
     #[must_use]
     pub(crate) fn has_pending_frame_load(&self) -> bool {
-        self.dials.has_pending_frame_load()
+        self.dials.has_pending_frame_load() || self.pending_frame_install.is_some()
     }
 
     pub(crate) fn mark_proxy_sets_replayed(&mut self) {
@@ -1851,6 +1863,10 @@ impl Document {
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-length
     pub(crate) fn update_history_mirror(&mut self, history: &crate::protocol::HistorySnapshot) {
+        if let Some(pending) = self.pending_frame_install.as_mut() {
+            pending.history = Some(history.clone());
+            return;
+        }
         self.set_history(history);
         if let Some(js) = self.js.as_ref() {
             let _ = js.restore_history(history.state.as_deref(), history.length);
@@ -4679,9 +4695,42 @@ impl Document {
         let crate::protocol::ResponseBody::Bytes(body) = &outcome.body else {
             return;
         };
-        // https://html.spec.whatwg.org/multipage/document-lifecycle.html#creating-and-initializing-a-document-object
-        self.set_document_referrer(outcome.referrer.clone());
-        self.install_frame_response(&head, body, None);
+        if self.frame == FrameId::MAIN {
+            // https://html.spec.whatwg.org/multipage/document-lifecycle.html#creating-and-initializing-a-document-object
+            self.set_document_referrer(outcome.referrer.clone());
+            self.install_frame_response(&head, body, None);
+            return;
+        }
+        self.pending_frame_install = Some(Box::new(PendingFrameInstall {
+            head,
+            body: body.clone(),
+            referrer: outcome.referrer.clone(),
+            history: None,
+        }));
+    }
+
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#creating-and-initializing-a-document-object
+    pub(crate) fn install_pending_frame_response(&mut self) -> bool {
+        let Some(pending) = self.pending_frame_install.take() else {
+            return false;
+        };
+        let PendingFrameInstall {
+            head,
+            body,
+            referrer,
+            history,
+        } = *pending;
+        self.set_document_referrer(referrer);
+        self.install_frame_response(&head, &body, None);
+        if let Some(history) = history {
+            self.update_history_mirror(&history);
+        }
+        true
+    }
+
+    #[must_use]
+    pub(crate) fn has_pending_frame_install(&self) -> bool {
+        self.pending_frame_install.is_some()
     }
 
     // https://html.spec.whatwg.org/multipage/semantics.html#has-a-style-sheet-that-is-blocking-scripts — media is evaluated by media type only; feature conditions assume a match.
