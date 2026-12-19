@@ -4485,6 +4485,7 @@ mod tests {
             )
             .as_bytes(),
             &anyrender_svg::usvg::Options::default(),
+            &anyrender_svg::usvg::Resolvers::default(),
         )
         .expect("test SVG")
     }
