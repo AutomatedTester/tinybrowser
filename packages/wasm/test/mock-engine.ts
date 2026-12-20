@@ -12,6 +12,7 @@ import type {
   FetchRequest,
   FrameEvent,
   FrameInfo,
+  LogLevel,
   NavigationResponse,
   NodeHandle,
   NodeState,
@@ -87,6 +88,8 @@ export interface MockState {
   cancelFetchCalls: bigint[];
   startFetch: ((request: FetchRequest) => boolean) | undefined;
   cancelFetch: ((id: bigint) => void) | undefined;
+  log: ((level: LogLevel, message: string) => void) | undefined;
+  logCalls: Array<{ level: LogLevel; message: string }>;
   stopCalls: number;
   nextFetchId: bigint;
   nextOwner: bigint;
@@ -459,6 +462,7 @@ export class MockTab implements RawTab {
     return this.#closed;
   }
 
+
   setUserAgentOverride(value?: RawIdentitySpec): void {
     this.#userAgent = identityUserAgent(value);
   }
@@ -672,9 +676,18 @@ export class MockTab implements RawTab {
   }
 }
 
+function bindFailure(payload: unknown): Error {
+  const error = new Error("mock bind error");
+  Object.defineProperty(error, "payload", { value: payload, enumerable: false });
+  return error;
+}
+
 export class MockUserContext implements RawUserContext {
   readonly state: MockState;
   readonly timeZone: string | undefined;
+  readonly idValue: string;
+  readonly ownTabs: MockTab[] = [];
+  closed = false;
   readonly #userAgent: string;
   readonly #cookies: WitCookie[] = [];
   readonly #localStorage = new Map<string, WitStorageEntry[]>();
@@ -684,7 +697,34 @@ export class MockUserContext implements RawUserContext {
     this.state = state;
     this.timeZone = options.timeZone;
     this.#userAgent = identityUserAgent(options.identity);
+    this.idValue = `mock-context-${state.contexts.length + 1}`;
     state.contexts.push(this);
+  }
+
+  id(): string {
+    return this.idValue;
+  }
+
+  tabIds(): BigUint64Array {
+    return BigUint64Array.from(
+      this.ownTabs.filter((tab) => !tab.isClosed()).map((tab) => tab.ownerValue),
+    );
+  }
+
+  bindTab(id: bigint): RawTab {
+    const tab = this.ownTabs.find(
+      (candidate) => candidate.ownerValue === id && !candidate.isClosed(),
+    );
+    if (tab === undefined) throw bindFailure({ tag: "no-such-tab", val: id });
+    return tab;
+  }
+
+  close(): void {
+    if (this.closed) throw new Error("user context is closed");
+    this.closed = true;
+    for (const tab of this.ownTabs) {
+      if (!tab.isClosed()) tab.close();
+    }
   }
 
   userAgent(): string {
@@ -694,6 +734,7 @@ export class MockUserContext implements RawUserContext {
   createTab(): RawTab {
     const tab = new MockTab(this.state, "about:blank", "");
     this.state.tabs.push(tab);
+    this.ownTabs.push(tab);
     return tab;
   }
 
@@ -810,6 +851,8 @@ export function createMockState(scenario: MockScenario = {}): MockState {
     cancelFetchCalls: [],
     startFetch: undefined,
     cancelFetch: undefined,
+    log: undefined,
+    logCalls: [],
     stopCalls: 0,
     nextFetchId: 1n,
     nextOwner: 1n,
@@ -878,6 +921,22 @@ export class MockBrowser implements RawBrowser {
 
   createUserContext(options: RawUserContextOptions = {}): RawUserContext {
     return new MockUserContext(this.state, options);
+  }
+
+  userContextIds(): string[] {
+    return this.state.contexts
+      .filter((context) => !context.closed)
+      .map((context) => context.idValue);
+  }
+
+  bindUserContext(id: string): RawUserContext {
+    const context = this.state.contexts.find(
+      (candidate) => candidate.idValue === id && !candidate.closed,
+    );
+    if (context === undefined) {
+      throw bindFailure({ tag: "no-such-user-context", val: id });
+    }
+    return context;
   }
 
   createCdpSession(): RawCdpSession {
@@ -1019,10 +1078,12 @@ export function createMockInstantiate(
     const startFetch: unknown = Reflect.get(host, "startFetch");
     const cancelFetch: unknown = Reflect.get(host, "cancelFetch");
     const userPrompt: unknown = Reflect.get(host, "userPrompt");
+    const log: unknown = Reflect.get(host, "log");
     if (
       typeof startFetch !== "function" ||
       typeof cancelFetch !== "function" ||
-      typeof userPrompt !== "function"
+      typeof userPrompt !== "function" ||
+      typeof log !== "function"
     ) {
       throw new Error("mock instantiate is missing host functions");
     }
@@ -1040,6 +1101,10 @@ export function createMockInstantiate(
         message,
         defaultValue,
       ]) as PromptOutcome;
+    };
+    state.log = (level: LogLevel, message: string) => {
+      state.logCalls.push({ level, message });
+      Reflect.apply(log, host, [level, message]);
     };
     return {
       engine,

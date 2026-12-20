@@ -35,6 +35,11 @@ pub(crate) struct HostTransport {
     next_id: AtomicU64,
 }
 
+struct AbortedConnections {
+    fetches: Vec<u64>,
+    websockets: Vec<u64>,
+}
+
 impl HostTransport {
     pub(crate) fn new(max_body_bytes: u64) -> Self {
         Self {
@@ -59,6 +64,44 @@ impl HostTransport {
 
     pub(crate) fn has_outstanding(&self) -> bool {
         !lock(&self.exchanges).is_empty()
+    }
+
+    pub(crate) fn pending_fetch_count(&self) -> u32 {
+        u32::try_from(lock(&self.exchanges).len()).unwrap_or(u32::MAX)
+    }
+
+    pub(crate) fn open_websocket_count(&self) -> u32 {
+        u32::try_from(lock(&self.sockets).len()).unwrap_or(u32::MAX)
+    }
+
+    // https://fetch.spec.whatwg.org/#concept-fetch-terminate
+    // https://websockets.spec.whatwg.org/#fail-the-websocket-connection
+    // https://www.rfc-editor.org/rfc/rfc6455#section-7.4.1
+    pub(crate) fn abort_all(&self) {
+        let aborted = self.fail_all_locally();
+        for id in aborted.fetches {
+            host::cancel_fetch(id);
+        }
+        for id in aborted.websockets {
+            host::close_websocket(id, 1001, "");
+        }
+    }
+
+    fn fail_all_locally(&self) -> AbortedConnections {
+        let exchanges: Vec<(u64, Arc<Exchange<Answer>>)> = lock(&self.exchanges).drain().collect();
+        let mut fetches = Vec::with_capacity(exchanges.len());
+        for (id, exchange) in exchanges {
+            exchange.complete(Err(FetchError::Cancelled));
+            fetches.push(id);
+        }
+        let websockets: Vec<u64> = lock(&self.sockets).keys().copied().collect();
+        for &id in &websockets {
+            let _delivered = self.closed_websocket(id, false, 1006, String::new());
+        }
+        AbortedConnections {
+            fetches,
+            websockets,
+        }
     }
 
     // https://websockets.spec.whatwg.org/#websocket-opening-handshake
@@ -416,5 +459,25 @@ mod tests {
         assert!(transport.abandon(42));
         assert!(!transport.complete(42, Err(FetchError::Connect)));
         assert!(!abandoned.is_completed());
+    }
+
+    #[test]
+    fn aborting_fails_every_fetch_and_ignores_the_late_host_answer() {
+        let transport = HostTransport::new(1024);
+        let first = Arc::new(Exchange::new());
+        let second = Arc::new(Exchange::new());
+        lock(&transport.exchanges).insert(3, Arc::clone(&first));
+        lock(&transport.exchanges).insert(9, Arc::clone(&second));
+
+        let mut aborted = transport.fail_all_locally();
+        aborted.fetches.sort_unstable();
+        assert_eq!(aborted.fetches, vec![3, 9]);
+        assert_eq!(aborted.websockets, Vec::<u64>::new());
+        assert!(!transport.has_outstanding());
+        assert!(first.is_completed());
+        assert!(second.is_completed());
+
+        assert!(!transport.complete(3, Err(FetchError::Timeout)));
+        assert!(!transport.closed_websocket(9, true, 1000, String::new()));
     }
 }

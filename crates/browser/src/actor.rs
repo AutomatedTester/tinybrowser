@@ -22,9 +22,9 @@ use url::Url;
 use crate::assignment::{Assignment, RendererWake};
 use crate::browser::{BrowserLifecycleEvent, LifecycleNotifier, TabRegistry};
 use crate::context::{PartitionServices, UserContextId};
-use crate::download::{
-    self, DownloadFile, DownloadFinished, DownloadId, DownloadOutcome, DownloadStarted,
-};
+#[cfg(not(target_family = "wasm"))]
+use crate::download::DownloadFile;
+use crate::download::{self, DownloadFinished, DownloadId, DownloadOutcome, DownloadStarted};
 use crate::exchange::{self, Queue, RequestId, ServerInput};
 use crate::frames::{FrameInfo, MainSpace};
 use crate::history::{
@@ -345,6 +345,11 @@ enum Command {
     },
     ScheduleState {
         reply: ReplySender<renderer::ScheduleState>,
+    },
+    // https://tc39.es/ecma262/#sec-math.random
+    ReseedRandom {
+        seed: u64,
+        reply: ReplySender<()>,
     },
     Dom {
         frame: FrameId,
@@ -903,6 +908,12 @@ impl TabHandle {
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model
     pub async fn schedule_state(&self) -> Result<renderer::ScheduleState, TabError> {
         self.ask(|reply| Command::ScheduleState { reply }).await
+    }
+
+    // https://tc39.es/ecma262/#sec-math.random
+    pub async fn reseed_random(&self, seed: u64) -> Result<(), TabError> {
+        self.ask(|reply| Command::ReseedRandom { seed, reply })
+            .await
     }
 
     #[must_use]
@@ -4070,6 +4081,13 @@ impl DownloadJob {
 }
 
 // https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download
+#[cfg(target_family = "wasm")]
+fn save_bytes(_folder: &std::path::Path, _name: &str, _body: &[u8]) -> DownloadOutcome {
+    DownloadOutcome::Canceled
+}
+
+// https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download
+#[cfg(not(target_family = "wasm"))]
 fn save_bytes(folder: &std::path::Path, name: &str, body: &[u8]) -> DownloadOutcome {
     let saved = DownloadFile::create(folder, name).and_then(|mut file| {
         file.write(body)?;
@@ -4087,6 +4105,18 @@ fn save_bytes(folder: &std::path::Path, name: &str, body: &[u8]) -> DownloadOutc
 }
 
 // https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download — an HTTP error status cancels the download, as in Chromium.
+#[cfg(target_family = "wasm")]
+async fn save_response(
+    _network: &TabNetworkHandle,
+    _outcome: NavOutcome,
+    _folder: &std::path::Path,
+    _name: &str,
+) -> DownloadOutcome {
+    DownloadOutcome::Canceled
+}
+
+// https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download — an HTTP error status cancels the download, as in Chromium.
+#[cfg(not(target_family = "wasm"))]
 async fn save_response(
     network: &TabNetworkHandle,
     outcome: NavOutcome,
@@ -4418,7 +4448,8 @@ impl Command {
             },
             LoadHtml, LoadHtmlAt, ImportHistory, Goto, Execute, AddInitScript, MountInitScript,
             ReleaseHeldBindings, AddBinding, RemoveInitScript, SetViewport, Identity,
-            SetPageState, SetExtraHeaders, Viewport, ContentSize, ScheduleState, Dom, Screenshot, Render,
+            SetPageState, SetExtraHeaders, Viewport, ContentSize, ScheduleState, ReseedRandom, Dom,
+            Screenshot, Render,
             DocumentGeneration, RunUntilLoadTimeout, RunUntilJsTrue, AdoptRenderer
         )
     }
@@ -4497,6 +4528,7 @@ impl Command {
             Command::Viewport { reply } => answer(reply, Ok(tab.viewport)),
             Command::ContentSize { frame, reply } => serve_content_size(tab, frame, reply).await,
             Command::ScheduleState { reply } => serve_schedule_state(tab, reply).await,
+            Command::ReseedRandom { seed, reply } => answer(reply, reseed_random(tab, seed).await),
             Command::Dom {
                 frame,
                 request,
@@ -4907,6 +4939,16 @@ async fn serve_document_generation(tab: &mut Tab, frame: FrameId, reply: ReplySe
             .await
             .and_then(reply_generation),
     );
+}
+
+// https://tc39.es/ecma262/#sec-math.random
+async fn reseed_random(tab: &mut Tab, seed: u64) -> Result<(), TabError> {
+    if tab.renderer.is_none() {
+        return Ok(());
+    }
+    tab.renderer_request(RendererCommand::ReseedRandom { seed })
+        .await
+        .and_then(reply_unit)
 }
 
 async fn serve_schedule_state(tab: &mut Tab, reply: ReplySender<renderer::ScheduleState>) {

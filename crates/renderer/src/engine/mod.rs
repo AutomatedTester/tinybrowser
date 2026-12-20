@@ -187,7 +187,16 @@ impl Engine {
         identity: net::ValidIdentity,
         fonts: &crate::Fonts,
     ) -> Self {
-        let group = EngineGroup::new(fonts, WorkerHosting::Threads);
+        let group = {
+            #[cfg(target_family = "wasm")]
+            {
+                EngineGroup::new(fonts, WorkerHosting::Cooperative)
+            }
+            #[cfg(not(target_family = "wasm"))]
+            {
+                EngineGroup::new(fonts, WorkerHosting::Threads)
+            }
+        };
         Self::in_group(&group, services, stop, wake, identity)
     }
 
@@ -1625,6 +1634,26 @@ impl Engine {
                 .js_runtime
                 .set_time_zone(crate::protocol::TimeZone::host()),
         }
+    }
+
+    // https://tc39.es/ecma262/#sec-math.random
+    pub fn reseed_random(&self, seed: u64) {
+        self.js_runtime
+            .reseed_random(crate::derive_random_seed(seed, 0));
+        let mut index = 1;
+        for worker in self.inline_workers.values() {
+            worker.reseed_random(crate::derive_random_seed(seed, index));
+            index += 1;
+        }
+        self.runtime.worker_dir.with_workers(|workers| {
+            for (id, worker) in workers.iter_mut() {
+                if self.inline_workers.contains_key(id) {
+                    continue;
+                }
+                worker.send_reseed_random(crate::derive_random_seed(seed, index));
+                index += 1;
+            }
+        });
     }
 
     // https://html.spec.whatwg.org/multipage/interaction.html#system-visibility-state

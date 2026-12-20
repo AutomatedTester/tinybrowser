@@ -768,7 +768,7 @@ pub use extensions::{
     Window, WindowCreateData, WindowState, WindowType, WindowUpdateInfo, WindowsApiCall, World,
     WorldProperties,
 };
-pub use js::{Stop, TURN_SCRIPT_BUDGET};
+pub use js::{Stop, TURN_SCRIPT_BUDGET, derive_random_seed};
 pub use protocol::{
     AxNode, AxProperty, AxPropertyValue, AxTreeOptions, BlobRecord, BodyDelivery, BrowserEvent,
     BrowserServices, BrowsingContextHost, ConsoleLevel, ContextName, CorsMode, CorsRequest,

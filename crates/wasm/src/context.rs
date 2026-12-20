@@ -1,36 +1,40 @@
-use std::cell::RefCell;
-use std::collections::HashSet;
+use std::ops::Deref;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use browser::{
-    BrowserHandle, BrowserLifecycleEvent, InitScriptId, TabHandle, TabId, UserContextId,
-    UserContextOptions,
+    BrowserHandle, BrowserLifecycleEvent, InitScriptId, TabId, UserContextId, UserContextOptions,
 };
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::TryRecvError;
 
 use crate::bindings::exports::tinybrowser::browser::engine::{
-    Cookie, GuestUserContext, OpenedTab, StorageEntry, StorageState, Tab as ExportTab,
+    BindError, Cookie, GuestUserContext, OpenedTab, StorageEntry, StorageState, Tab as ExportTab,
 };
 use crate::browser_resource::extension_id;
+use crate::exchange::lock;
+use crate::registry::Registry;
 use crate::runtime;
-use crate::tab::Tab;
+use crate::tab::{TabBinding, TabState};
 
-pub(crate) struct UserContext {
+const CLOSED_ERROR: &str = "user context is closed";
+
+pub(crate) struct ContextState {
     browser: BrowserHandle,
     id: UserContextId,
-    lifecycle: RefCell<broadcast::Receiver<BrowserLifecycleEvent>>,
-    known_tabs: RefCell<HashSet<u64>>,
-    pending_opened: RefCell<Vec<(TabId, Option<TabId>, TabHandle)>>,
-    pending_closed: RefCell<Vec<u64>>,
+    lifecycle: Mutex<broadcast::Receiver<BrowserLifecycleEvent>>,
+    pending_opened: Mutex<Vec<(u64, Option<u64>)>>,
+    pending_closed: Mutex<Vec<u64>>,
+    closed: AtomicBool,
 }
 
-impl UserContext {
+impl ContextState {
     pub(crate) fn open(
         browser: BrowserHandle,
         identity: Option<net::ValidIdentity>,
         time_zone: Option<String>,
-    ) -> Result<Self, String> {
+    ) -> Result<Arc<Self>, String> {
         let options = UserContextOptions {
             identity,
             time_zone,
@@ -39,19 +43,32 @@ impl UserContext {
         let id = runtime::drive_sync(browser.create_user_context_with(options))?;
         let id = id.map_err(|error| error.to_string())?;
         let lifecycle = browser.subscribe();
-        Ok(Self {
+        Ok(Arc::new(Self {
             browser,
             id,
-            lifecycle: RefCell::new(lifecycle),
-            known_tabs: RefCell::new(HashSet::new()),
-            pending_opened: RefCell::new(Vec::new()),
-            pending_closed: RefCell::new(Vec::new()),
-        })
+            lifecycle: Mutex::new(lifecycle),
+            pending_opened: Mutex::new(Vec::new()),
+            pending_closed: Mutex::new(Vec::new()),
+            closed: AtomicBool::new(false),
+        }))
     }
 
-    fn drain_lifecycle(&self) {
+    pub(crate) const fn id(&self) -> &UserContextId {
+        &self.id
+    }
+
+    fn ensure_open(&self) -> Result<(), String> {
+        if self.closed.load(Ordering::Acquire) {
+            Err(CLOSED_ERROR.to_owned())
+        } else {
+            Ok(())
+        }
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextCreated
+    pub(crate) fn drain_lifecycle(&self, registry: &Registry) {
         loop {
-            let event = self.lifecycle.borrow_mut().try_recv();
+            let event = lock(&self.lifecycle).try_recv();
             match event {
                 Ok(BrowserLifecycleEvent::TabCreated {
                     tab,
@@ -59,22 +76,20 @@ impl UserContext {
                     opener,
                     ..
                 }) => {
-                    if user_context != self.id {
-                        continue;
-                    }
-                    if self.known_tabs.borrow_mut().remove(&tab.get()) {
+                    if user_context != self.id || registry.contains_tab(tab.get()) {
                         continue;
                     }
                     if let Ok(handle) = self.browser.tab(tab) {
-                        self.pending_opened.borrow_mut().push((tab, opener, handle));
+                        registry.insert_tab(TabState::open(handle, self.browser.clone()));
+                        lock(&self.pending_opened).push((tab.get(), opener.map(TabId::get)));
                     }
                 }
                 Ok(BrowserLifecycleEvent::TabClosed {
                     tab, user_context, ..
                 }) => {
                     if user_context == self.id {
-                        self.known_tabs.borrow_mut().remove(&tab.get());
-                        self.pending_closed.borrow_mut().push(tab.get());
+                        registry.remove_tab(tab.get());
+                        lock(&self.pending_closed).push(tab.get());
                     }
                 }
                 Err(TryRecvError::Empty | TryRecvError::Closed) => break,
@@ -88,20 +103,70 @@ impl UserContext {
     }
 }
 
-impl Drop for UserContext {
-    fn drop(&mut self) {
-        let _ = runtime::drive_sync(self.browser.remove_user_context(&self.id));
+pub(crate) struct UserContextBinding {
+    state: Arc<ContextState>,
+    registry: Arc<Registry>,
+}
+
+impl UserContextBinding {
+    pub(crate) const fn new(state: Arc<ContextState>, registry: Arc<Registry>) -> Self {
+        Self { state, registry }
+    }
+
+    fn bind(&self, tab: Arc<TabState>) -> ExportTab {
+        ExportTab::new(TabBinding::new(tab, Arc::clone(&self.registry)))
     }
 }
 
-impl GuestUserContext for UserContext {
+impl Deref for UserContextBinding {
+    type Target = ContextState;
+
+    fn deref(&self) -> &ContextState {
+        &self.state
+    }
+}
+
+impl GuestUserContext for UserContextBinding {
+    fn id(&self) -> String {
+        self.id.as_str().to_owned()
+    }
+
+    fn tab_ids(&self) -> Vec<u64> {
+        self.drain_lifecycle(&self.registry);
+        self.registry.tab_ids_in(self.id.as_str())
+    }
+
+    fn bind_tab(&self, id: u64) -> Result<ExportTab, BindError> {
+        if runtime::is_frozen() {
+            return Err(BindError::Frozen);
+        }
+        self.drain_lifecycle(&self.registry);
+        let tab = self
+            .registry
+            .tab(id)
+            .filter(|tab| tab.user_context() == &self.id)
+            .ok_or(BindError::NoSuchTab(id))?;
+        Ok(self.bind(tab))
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-browser-removeUserContext
+    fn close(&self) -> Result<(), String> {
+        self.ensure_open()?;
+        runtime::drive_sync(self.browser.remove_user_context(&self.id))?
+            .map_err(|error| error.to_string())?;
+        self.closed.store(true, Ordering::Release);
+        self.registry.remove_context(self.id.as_str());
+        Ok(())
+    }
+
     fn create_tab(&self) -> Result<ExportTab, String> {
+        self.ensure_open()?;
         let handle = runtime::drive_sync(self.browser.create_tab(&self.id))?;
         let handle = handle.map_err(|error| error.to_string())?;
-        self.known_tabs.borrow_mut().insert(handle.id().get());
         // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-top-level-traversable — the tab keeps its initial about:blank document until the first navigation replaces it.
-        let tab = Tab::new(handle, self.browser.clone());
-        Ok(ExportTab::new(tab))
+        let tab = TabState::open(handle, self.browser.clone());
+        self.registry.insert_tab(Arc::clone(&tab));
+        Ok(self.bind(tab))
     }
 
     fn user_agent(&self) -> String {
@@ -148,6 +213,7 @@ impl GuestUserContext for UserContext {
     }
 
     fn import_storage_state(&self, state: StorageState) -> Result<(), String> {
+        self.ensure_open()?;
         let now = SystemTime::now();
         let mut cookies = Vec::with_capacity(state.cookies.len());
         for cookie in state.cookies {
@@ -198,6 +264,7 @@ impl GuestUserContext for UserContext {
     }
 
     fn set_cookie(&self, url: String, header: String) -> Result<bool, String> {
+        self.ensure_open()?;
         let parsed = url::Url::parse(&url).map_err(|_| format!("invalid url: {url}"))?;
         self.browser
             .add_cookie(&self.id, &header, &parsed)
@@ -243,6 +310,7 @@ impl GuestUserContext for UserContext {
 
     // https://developer.chrome.com/docs/extensions/reference/api/action
     fn trigger_extension_action(&self, id: String, tab: u64) -> Result<Option<ExportTab>, String> {
+        self.ensure_open()?;
         let id = extension_id(&id)?;
         let source = self
             .browser
@@ -254,28 +322,32 @@ impl GuestUserContext for UserContext {
         let result = runtime::drive_sync(self.browser.trigger_extension_action(id, source.id()))?;
         Ok(match result.map_err(|error| error.to_string())? {
             browser::ExtensionActionResult::Popup(popup) => {
-                self.known_tabs.borrow_mut().insert(popup.id().get());
-                Some(ExportTab::new(Tab::new(popup, self.browser.clone())))
+                let tab = TabState::open(popup, self.browser.clone());
+                self.registry.insert_tab(Arc::clone(&tab));
+                Some(self.bind(tab))
             }
             browser::ExtensionActionResult::Clicked(_) => None,
         })
     }
 
     fn take_opened_tabs(&self) -> Vec<OpenedTab> {
-        self.drain_lifecycle();
-        let opened = std::mem::take(&mut *self.pending_opened.borrow_mut());
+        self.drain_lifecycle(&self.registry);
+        let opened = std::mem::take(&mut *lock(&self.pending_opened));
         opened
             .into_iter()
-            .map(|(tab, opener, handle)| OpenedTab {
-                id: tab.get(),
-                opener: opener.map(TabId::get),
-                tab: ExportTab::new(Tab::new(handle, self.browser.clone())),
+            .filter_map(|(id, opener)| {
+                let tab = self.registry.tab(id)?;
+                Some(OpenedTab {
+                    id,
+                    opener,
+                    tab: self.bind(tab),
+                })
             })
             .collect()
     }
 
     fn take_closed_tabs(&self) -> Vec<u64> {
-        self.drain_lifecycle();
-        std::mem::take(&mut *self.pending_closed.borrow_mut())
+        self.drain_lifecycle(&self.registry);
+        std::mem::take(&mut *lock(&self.pending_closed))
     }
 }

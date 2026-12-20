@@ -6,6 +6,8 @@ import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 
+import type { GuestClock } from "./guest-clock.js";
+
 export type WasiImports = Record<string, Record<string, unknown>>;
 
 export interface WasiSinks {
@@ -14,7 +16,7 @@ export interface WasiSinks {
 }
 
 export interface WasiService {
-  readonly imports: WasiImports;
+  readonly makeImports: (clock: GuestClock) => WasiImports;
 }
 
 export interface MinimalWasiOptions {
@@ -270,26 +272,20 @@ export class Wasi extends Context.Service<Wasi, WasiService>()(
   "@tinybrowser/wasm/Wasi",
 ) {
   static layer(options: WasiSinks = {}): Layer.Layer<Wasi> {
-    return Layer.effect(
-      Wasi,
-      Effect.map(Clock.Clock, (clock) => ({
-        imports: createMinimalWasi({
-          clock,
-          ...(options.stdout === undefined
-            ? {}
-            : { onStdout: options.stdout }),
-          ...(options.stderr === undefined
-            ? {}
-            : { onStderr: options.stderr }),
+    return Layer.succeed(Wasi, {
+      makeImports: (clock) =>
+        createMinimalWasi({
+          monotonicNs: () => clock.monotonicNs(),
+          nowMs: () => clock.wallMs(),
+          ...(options.stdout === undefined ? {} : { onStdout: options.stdout }),
+          ...(options.stderr === undefined ? {} : { onStderr: options.stderr }),
         }),
-      })),
-    );
+    });
   }
 
   static readonly layerLogger: Layer.Layer<Wasi> = Layer.effect(
     Wasi,
     Effect.gen(function* () {
-      const clock = yield* Clock.Clock;
       const messages = yield* Queue.unbounded<{
         readonly level: "info" | "warning";
         readonly text: string;
@@ -304,15 +300,17 @@ export class Wasi extends Context.Service<Wasi, WasiService>()(
         ),
       );
       return {
-        imports: createMinimalWasi({
-          clock,
-          onStdout: (text) => {
-            Queue.offerUnsafe(messages, { level: "info", text });
-          },
-          onStderr: (text) => {
-            Queue.offerUnsafe(messages, { level: "warning", text });
-          },
-        }),
+        makeImports: (clock: GuestClock) =>
+          createMinimalWasi({
+            monotonicNs: () => clock.monotonicNs(),
+            nowMs: () => clock.wallMs(),
+            onStdout: (text) => {
+              Queue.offerUnsafe(messages, { level: "info", text });
+            },
+            onStderr: (text) => {
+              Queue.offerUnsafe(messages, { level: "warning", text });
+            },
+          }),
       };
     }),
   );

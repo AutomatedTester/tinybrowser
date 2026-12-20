@@ -756,6 +756,38 @@ impl BrowserHandle {
         partition.service_workers.schedule_state().await
     }
 
+    // https://tc39.es/ecma262/#sec-math.random
+    pub async fn reseed_random(&self, seed: u64) -> Result<(), ReseedRandomError> {
+        self.ensure_open().map_err(ReseedRandomError::Browser)?;
+        let mut tabs = self.tabs.ids();
+        tabs.sort_unstable();
+        let mut index = 0_u64;
+        for id in tabs {
+            if let Some(tab) = self.tabs.tab(id) {
+                tab.reseed_random(renderer::derive_random_seed(seed, index))
+                    .await
+                    .map_err(|error| ReseedRandomError::Tab { tab: id, error })?;
+            }
+            index += 1;
+        }
+        let mut user_contexts = self.context.user_contexts();
+        user_contexts.sort_unstable_by(|left, right| left.as_str().cmp(right.as_str()));
+        for user_context in user_contexts {
+            if let Some(partition) = self.context.partition_services(&user_context) {
+                partition
+                    .service_workers
+                    .reseed_random(renderer::derive_random_seed(seed, index))
+                    .await
+                    .map_err(|error| ReseedRandomError::ServiceWorkers {
+                        user_context: user_context.clone(),
+                        error,
+                    })?;
+            }
+            index += 1;
+        }
+        Ok(())
+    }
+
     // https://w3c.github.io/webdriver-bidi/#original-opener
     #[must_use]
     pub fn original_opener(&self, id: TabId) -> Option<(TabId, renderer::FrameId)> {
@@ -1360,6 +1392,40 @@ impl fmt::Display for BrowserError {
 }
 
 impl std::error::Error for BrowserError {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReseedRandomError {
+    Browser(BrowserError),
+    Tab {
+        tab: TabId,
+        error: renderer::TabError,
+    },
+    ServiceWorkers {
+        user_context: UserContextId,
+        error: renderer::TabError,
+    },
+}
+
+impl fmt::Display for ReseedRandomError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Browser(error) => write!(formatter, "{error}"),
+            Self::Tab { tab, error } => {
+                write!(formatter, "reseeding tab {} failed: {error}", tab.get())
+            }
+            Self::ServiceWorkers {
+                user_context,
+                error,
+            } => write!(
+                formatter,
+                "reseeding the service workers of user context {} failed: {error}",
+                user_context.as_str()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ReseedRandomError {}
 
 #[cfg(test)]
 mod tests {

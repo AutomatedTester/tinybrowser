@@ -800,6 +800,7 @@ async function boundBridge(
   });
   await module.instantiate(unusedModuleLoader, {
     "tinybrowser:browser/host": {
+      log: () => {},
       startFetch: bridge.startFetch,
       cancelFetch: bridge.cancelFetch,
       userPrompt: () => ({ tag: "dismissed" }),

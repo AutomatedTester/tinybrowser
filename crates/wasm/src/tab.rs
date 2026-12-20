@@ -1,9 +1,10 @@
-use std::cell::RefCell;
+use std::ops::Deref;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use browser::{
     AutomationSession, BrowserHandle, ExecuteScriptOptions, FrameInfo, ImportedHistoryEntry,
-    NavigableUrl, Override, ScriptInstallTiming, TabEvent, TabHandle,
+    NavigableUrl, Override, ScriptInstallTiming, TabEvent, TabHandle, UserContextId,
 };
 use renderer::{FrameId, HistoryHandling, RemoteValue, ScriptSource};
 
@@ -16,30 +17,40 @@ use crate::bindings::exports::tinybrowser::browser::engine::{
     ScreenshotFormat, ScreenshotRequest, StorageEntry, TabState as WitTabState, UploadFile,
 };
 use crate::bindings::tinybrowser::browser::types::IdentitySpec as WireIdentitySpec;
+use crate::exchange::lock;
 use crate::input;
+use crate::registry::Registry;
 use crate::runtime;
 
-pub(crate) struct Tab {
+pub(crate) struct TabState {
     browser: BrowserHandle,
     handle: TabHandle,
     automation: AutomationSession,
-    events: RefCell<Option<tokio::sync::mpsc::Receiver<TabEvent>>>,
-    pending_events: RefCell<Vec<FrameEvent>>,
-    last_response: RefCell<Option<NavigationResponse>>,
+    events: Mutex<Option<tokio::sync::mpsc::Receiver<TabEvent>>>,
+    pending_events: Mutex<Vec<FrameEvent>>,
+    last_response: Mutex<Option<NavigationResponse>>,
 }
 
-impl Tab {
-    pub(crate) fn new(tab: TabHandle, browser: BrowserHandle) -> Self {
+impl TabState {
+    pub(crate) fn open(tab: TabHandle, browser: BrowserHandle) -> Arc<Self> {
         let automation = browser.open_automation_session();
         let events = tab.subscribe().ok();
-        Self {
+        Arc::new(Self {
             browser,
             handle: tab,
             automation,
-            events: RefCell::new(events),
-            pending_events: RefCell::new(Vec::new()),
-            last_response: RefCell::new(None),
-        }
+            events: Mutex::new(events),
+            pending_events: Mutex::new(Vec::new()),
+            last_response: Mutex::new(None),
+        })
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.handle.id().get()
+    }
+
+    pub(crate) fn user_context(&self) -> &UserContextId {
+        self.handle.user_context()
     }
 
     fn ensure_open(&self) -> Result<(), String> {
@@ -51,7 +62,7 @@ impl Tab {
     }
 
     fn drain_events(&self) {
-        let mut receiver = self.events.borrow_mut();
+        let mut receiver = lock(&self.events);
         let Some(receiver) = receiver.as_mut() else {
             return;
         };
@@ -63,7 +74,7 @@ impl Tab {
                 ..
             } = &event
             {
-                *self.last_response.borrow_mut() = Some(NavigationResponse {
+                *lock(&self.last_response) = Some(NavigationResponse {
                     url: url.clone(),
                     status: *status,
                     headers: headers
@@ -85,7 +96,7 @@ impl Tab {
                 None
             };
             if let Some(entry) = map_event(event, url) {
-                self.pending_events.borrow_mut().push(entry);
+                lock(&self.pending_events).push(entry);
             }
         }
     }
@@ -189,13 +200,35 @@ fn map_event(event: TabEvent, url: Option<String>) -> Option<FrameEvent> {
     })
 }
 
-impl Drop for Tab {
-    fn drop(&mut self) {
-        let _ = runtime::drive_sync(self.browser.close_tab(self.handle.id()));
+pub(crate) struct TabBinding {
+    state: Arc<TabState>,
+    registry: Arc<Registry>,
+}
+
+impl TabBinding {
+    pub(crate) const fn new(state: Arc<TabState>, registry: Arc<Registry>) -> Self {
+        Self { state, registry }
     }
 }
 
-impl GuestTab for Tab {
+impl Deref for TabBinding {
+    type Target = TabState;
+
+    fn deref(&self) -> &TabState {
+        &self.state
+    }
+}
+
+impl GuestTab for TabBinding {
+    // https://w3c.github.io/webdriver-bidi/#command-browsingContext-close
+    fn close(&self) -> Result<(), String> {
+        self.ensure_open()?;
+        runtime::drive_sync(self.browser.close_tab(self.handle.id()))?
+            .map_err(|error| error.to_string())?;
+        self.registry.remove_tab(self.id());
+        Ok(())
+    }
+
     fn set_content(&self, html: String, url: String) -> Result<(), String> {
         self.ensure_open()?;
         let parsed = url::Url::parse(&url).map_err(|_| format!("invalid url: {url}"))?;
@@ -258,7 +291,7 @@ impl GuestTab for Tab {
 
     fn last_response(&self) -> Option<NavigationResponse> {
         self.pump_events();
-        self.last_response.borrow().clone()
+        lock(&self.last_response).clone()
     }
 
     fn add_preload_script(&self, script: String) -> u64 {
@@ -545,7 +578,7 @@ impl GuestTab for Tab {
             return Ok(Vec::new());
         }
         self.pump_events();
-        Ok(std::mem::take(&mut *self.pending_events.borrow_mut()))
+        Ok(std::mem::take(&mut *lock(&self.pending_events)))
     }
 
     fn title(&self) -> Result<String, String> {

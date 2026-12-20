@@ -1,5 +1,6 @@
 import { describe, test, expect } from "vitest";
 
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -8,9 +9,13 @@ import * as Path from "effect/Path";
 import { systemError } from "effect/PlatformError";
 
 import type {
-  WasmModuleError} from "../src/index";
+  WasiImports,
+  WasiService,
+  WasmModuleError,
+} from "../src/index";
 import {
   fetchHttpClientLayer,
+  GuestClock,
   ProxyHttpClient,
   WasmModule,
   Wasi,
@@ -139,8 +144,12 @@ describe("WasmModule", () => {
   });
 });
 
-function stdoutOf(wasi: { imports: Record<string, Record<string, unknown>> }) {
-  const cli = wasi.imports["wasi:cli/stdout"];
+function importsOf(wasi: WasiService): WasiImports {
+  return wasi.makeImports(new GuestClock(Clock.Clock.defaultValue()));
+}
+
+function stdoutOf(imports: WasiImports) {
+  const cli = imports["wasi:cli/stdout"];
   if (cli === undefined) throw new Error("missing wasi:cli/stdout");
   const getStdout = cli["getStdout"];
   if (typeof getStdout !== "function") throw new Error("missing getStdout");
@@ -165,10 +174,11 @@ describe("Wasi", () => {
       ),
     );
 
-    const outStream = stdoutOf(wasi);
+    const imports = importsOf(wasi);
+    const outStream = stdoutOf(imports);
     outStream.checkWrite();
     outStream.write(encoder.encode("page says hi"));
-    const stderr = wasi.imports["wasi:cli/stderr"]?.["getStderr"];
+    const stderr = imports["wasi:cli/stderr"]?.["getStderr"];
     if (typeof stderr !== "function") throw new Error("missing getStderr");
     const errStream = stderr() as {
       checkWrite(): bigint;
@@ -183,7 +193,7 @@ describe("Wasi", () => {
 
   test("layer exposes every WASI import", () => {
     const wasi = Effect.runSync(Effect.provide(Wasi, Wasi.layer()));
-    expect(Object.keys(wasi.imports)).toHaveLength(19);
+    expect(Object.keys(importsOf(wasi))).toHaveLength(19);
   });
 
   test("layerLogger forwards stdout to Info and stderr to Warning", async () => {
@@ -196,11 +206,11 @@ describe("Wasi", () => {
     });
 
     const program = Effect.gen(function* () {
-      const wasi = yield* Wasi;
-      const stdout = stdoutOf(wasi);
+      const imports = importsOf(yield* Wasi);
+      const stdout = stdoutOf(imports);
       stdout.checkWrite();
       stdout.write(encoder.encode("hello from the page"));
-      yield* stdoutFlush(wasi);
+      yield* stdoutFlush(imports);
       yield* waitForLogs(logs);
       return [...logs];
     }).pipe(
@@ -217,11 +227,9 @@ describe("Wasi", () => {
   });
 });
 
-function stdoutFlush(wasi: {
-  imports: Record<string, Record<string, unknown>>;
-}): Effect.Effect<void> {
+function stdoutFlush(imports: WasiImports): Effect.Effect<void> {
   return Effect.sync(() => {
-    stdoutOf(wasi).blockingFlush();
+    stdoutOf(imports).blockingFlush();
   });
 }
 

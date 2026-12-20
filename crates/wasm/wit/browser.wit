@@ -119,6 +119,14 @@ interface types {
         session,
     }
 
+    enum log-level {
+        error,
+        warn,
+        info,
+        debug,
+        trace,
+    }
+
     record installed-extension {
         id: string,
         name: string,
@@ -141,7 +149,16 @@ interface types {
 }
 
 interface host {
-    use types.{fetch-request, prompt-kind, prompt-outcome, websocket-message, websocket-request};
+    use types.{
+        fetch-request,
+        log-level,
+        prompt-kind,
+        prompt-outcome,
+        websocket-message,
+        websocket-request,
+    };
+
+    log: func(level: log-level, message: string);
 
     start-fetch: func(request: fetch-request) -> bool;
 
@@ -497,6 +514,11 @@ interface engine {
     }
 
     resource user-context {
+        id: func() -> string;
+        tab-ids: func() -> list<u64>;
+        bind-tab: func(id: u64) -> result<tab, bind-error>;
+        /// https://w3c.github.io/webdriver-bidi/#command-browser-removeUserContext
+        close: func() -> result<_, string>;
         /// https://w3c.github.io/webdriver-bidi/#command-browsingContext-create
         create-tab: func() -> result<tab, string>;
         user-agent: func() -> string;
@@ -596,6 +618,89 @@ interface engine {
         window-id: func() -> option<u64>;
         window-opener: func() -> option<u64>;
         is-closed: func() -> bool;
+        /// https://w3c.github.io/webdriver-bidi/#command-browsingContext-close
+        close: func() -> result<_, string>;
+    }
+
+    enum snapshot-mode {
+        boot-only,
+        live-tabs,
+    }
+
+    enum in-flight-io-policy {
+        fail-if-pending,
+        abort-pending,
+    }
+
+    /// https://tc39.es/ecma262/#sec-math.random — reseeds Math.random() only; crypto.getRandomValues() always reads wasi:random
+    variant rng-restore-policy {
+        keep-frozen,
+        reseed-from-host,
+        set-seed(u64),
+    }
+
+    record prepare-snapshot-options {
+        mode: snapshot-mode,
+        in-flight-io: in-flight-io-policy,
+        drop-render-caches: bool,
+    }
+
+    record restore-snapshot-options {
+        expected-format-version: u32,
+        rng: rng-restore-policy,
+        log-level: option<string>,
+    }
+
+    record in-flight-io-counts {
+        fetches: u32,
+        websockets: u32,
+        file-reads: u32,
+        extension-reads: u32,
+    }
+
+    record snapshot-user-context {
+        id: string,
+        tabs: list<u64>,
+    }
+
+    record snapshot-manifest {
+        format-version: u32,
+        mode: snapshot-mode,
+        extension-count: u32,
+        font-family-count: u32,
+        user-contexts: list<snapshot-user-context>,
+        aborted-io: in-flight-io-counts,
+    }
+
+    record open-resources-counts {
+        user-contexts: u32,
+        tabs: u32,
+        cdp-sessions: u32,
+        webdriver-sessions: u32,
+    }
+
+    record format-version-mismatch {
+        expected: u32,
+        actual: u32,
+    }
+
+    variant snapshot-error {
+        open-resources(open-resources-counts),
+        in-flight-io(in-flight-io-counts),
+        already-frozen,
+        not-frozen,
+        no-snapshot-root,
+        format-version-mismatch(format-version-mismatch),
+        clock-went-backwards(u64),
+        reseed-failed(string),
+        unsupported(string),
+        invalid-option(string),
+    }
+
+    variant bind-error {
+        no-such-user-context(string),
+        no-such-tab(u64),
+        frozen,
     }
 
     resource browser {
@@ -634,7 +739,13 @@ interface engine {
         cdp-json-list: func(ws-host: string) -> string;
         /// https://chromedevtools.github.io/devtools-protocol/#endpoints
         cdp-json-protocol: func() -> string;
+        prepare-snapshot: func(options: prepare-snapshot-options) -> result<snapshot-manifest, snapshot-error>;
+        unfreeze-snapshot: func() -> result<_, snapshot-error>;
+        user-context-ids: func() -> list<string>;
+        bind-user-context: func(id: string) -> result<user-context, bind-error>;
     }
+
+    restore-snapshot: func(options: restore-snapshot-options) -> result<browser, snapshot-error>;
 
     resource cdp-session {
         handle-message: func(text: string) -> result<_, string>;

@@ -17,6 +17,7 @@ base64 = "0.23"
 browser = { workspace = true, default-features = false }
 bytes = "1"
 cdp = { workspace = true, default-features = false }
+getrandom = "0.4"
 net = { workspace = true }
 renderer = { workspace = true }
 rt = { workspace = true }

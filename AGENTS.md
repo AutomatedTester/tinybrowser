@@ -1,6 +1,6 @@
 # Tinybrowser
 
-We are building the smallest, lightest, and fastest browser that other apps can embed.
+We are building the smallest, lightest, and fastest browser for infrastructure: ultra-low resource usage, cheap to run at scale, and fast to snapshot and rehydrate without losing state.
 
 - Follow the WHATWG specs. Start every change and every review from the spec. Follow the algorithm steps in order, and put the spec link in a comment where you write the code (`// https://...`).
 - See how Chromium and Firefox do it, using online code search or raw GitHub links. Don't clone them. If the spec and a browser disagree, add a one-line note next to the spec link and follow the browser that matches the spec.

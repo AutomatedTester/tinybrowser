@@ -1049,7 +1049,7 @@ describe("driver time zone", () => {
   test("defaults the context time zone to the host's", async () => {
     const { browser } = await createBrowser();
     const context = browser.createUserContext();
-    expect((context.raw as MockUserContext).timeZone).toBe(
+    expect((context.raw as unknown as MockUserContext).timeZone).toBe(
       Intl.DateTimeFormat().resolvedOptions().timeZone,
     );
     browser.dispose();

@@ -1,5 +1,8 @@
+#[cfg(not(target_family = "wasm"))]
 use std::io::Write;
-use std::path::{Path, PathBuf};
+#[cfg(not(target_family = "wasm"))]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use renderer::FrameId;
@@ -53,6 +56,14 @@ pub enum DownloadOutcome {
 }
 
 // https://w3c.github.io/webdriver-bidi/#get-download-behavior — unset is implementation-defined: save into the default download folder.
+#[cfg(target_family = "wasm")]
+#[must_use]
+pub(crate) fn destination(_behavior: Option<DownloadBehavior>) -> Option<PathBuf> {
+    None
+}
+
+// https://w3c.github.io/webdriver-bidi/#get-download-behavior — unset is implementation-defined: save into the default download folder.
+#[cfg(not(target_family = "wasm"))]
 #[must_use]
 pub(crate) fn destination(behavior: Option<DownloadBehavior>) -> Option<PathBuf> {
     match behavior {
@@ -63,6 +74,7 @@ pub(crate) fn destination(behavior: Option<DownloadBehavior>) -> Option<PathBuf>
 }
 
 // https://w3c.github.io/webdriver-bidi/#get-download-behavior — UA-defined: the default folder is private to this user, so no other account can read a saved file.
+#[cfg(not(target_family = "wasm"))]
 fn default_folder() -> Option<PathBuf> {
     let folder = std::env::temp_dir().join("tinybrowser-downloads");
     match private_dir(&folder) {
@@ -74,7 +86,7 @@ fn default_folder() -> Option<PathBuf> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_family = "wasm")))]
 fn private_dir(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     std::fs::DirBuilder::new()
@@ -84,7 +96,7 @@ fn private_dir(path: &Path) -> std::io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
 }
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), not(target_family = "wasm")))]
 fn private_dir(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(path)
 }
@@ -158,8 +170,10 @@ fn sanitize(name: &str) -> String {
 }
 
 // https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download — UA-defined: a taken name gets a " (n)" suffix, as in Chromium, up to this many tries.
+#[cfg(not(target_family = "wasm"))]
 const MAX_NAME_ATTEMPTS: u32 = 1000;
 
+#[cfg(not(target_family = "wasm"))]
 fn numbered_name(name: &str, index: u32) -> String {
     if index == 0 {
         return name.to_owned();
@@ -170,6 +184,7 @@ fn numbered_name(name: &str, index: u32) -> String {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub(crate) struct DownloadFile {
     folder: PathBuf,
     name: String,
@@ -177,6 +192,7 @@ pub(crate) struct DownloadFile {
     file: Option<std::fs::File>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl DownloadFile {
     pub(crate) fn create(folder: &Path, name: &str) -> std::io::Result<Self> {
         std::fs::create_dir_all(folder)?;
@@ -229,6 +245,7 @@ impl DownloadFile {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Drop for DownloadFile {
     fn drop(&mut self) {
         self.file.take();

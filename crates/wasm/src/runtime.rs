@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Waker};
 #[cfg(target_family = "wasm")]
 use std::time::Duration;
@@ -17,6 +18,22 @@ use crate::bindings::tinybrowser::browser::types::{
 pub(crate) const PUMP_BUDGET: Duration = Duration::from_millis(5);
 
 const MAX_SETTLE_ROUNDS: usize = 1024;
+
+pub(crate) const FROZEN_ERROR: &str = "browser is frozen for snapshot";
+
+static FROZEN: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn freeze() {
+    FROZEN.store(true, Ordering::Release);
+}
+
+pub(crate) fn thaw() {
+    FROZEN.store(false, Ordering::Release);
+}
+
+pub(crate) fn is_frozen() -> bool {
+    FROZEN.load(Ordering::Acquire)
+}
 
 pub(crate) fn host_prompt(request: &PromptRequest) -> PromptOutcome {
     let kind = match request.kind {
@@ -39,6 +56,9 @@ pub(crate) fn host_prompt(request: &PromptRequest) -> PromptOutcome {
 
 pub(crate) fn settle<F: Future>(future: F) -> Result<F::Output, Pin<Box<F>>> {
     let mut future = Box::pin(future);
+    if is_frozen() {
+        return Err(future);
+    }
     let waker = Waker::noop();
     let mut context = Context::from_waker(waker);
     for _ in 0..MAX_SETTLE_ROUNDS {
@@ -65,11 +85,14 @@ fn run_ready() -> bool {
 }
 
 pub(crate) fn drive_sync<F: Future>(future: F) -> Result<F::Output, String> {
+    if is_frozen() {
+        return Err(FROZEN_ERROR.to_owned());
+    }
     settle(future).map_err(|_| "the manager did not settle without host input".to_owned())
 }
 
 pub(crate) fn pump() -> bool {
-    run_ready()
+    !is_frozen() && run_ready()
 }
 
 pub(crate) fn next_delay() -> Option<u64> {
@@ -87,6 +110,9 @@ fn next_deadline() -> Option<Instant> {
 }
 
 pub(crate) fn step_all() -> Option<u64> {
+    if is_frozen() {
+        return None;
+    }
     if pump() {
         return Some(0);
     }

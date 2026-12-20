@@ -4,7 +4,8 @@
 usage: tools/comment-check ROOT...
 
 Only `SAFETY:` invariants and spec/RFC URL citations (optionally followed by a
-one-line ` — ` disagreement or UA-defined-constant note) are allowed. `#!`
+one-line ` — ` disagreement or UA-defined-constant note) are allowed, and a URL
+may be cited only once within a run of consecutive comment lines. `#!`
 shebangs are ignored. YAML block scalars are program text, not comments, so
 their contents are never inspected. Only files git tracks or would track are
 checked, so ignored build output such as `apps/website/.astro` is skipped.
@@ -33,6 +34,9 @@ SHEBANG = re.compile(r"^\s*#!")
 SAFETY_HASH = re.compile(r"^\s*# SAFETY: \S")
 URL_HASH = re.compile(r"^\s*# ?<?https?://\S+>?( — .+)?$")
 BLOCK_HEADER = re.compile(r"(?::|\s)[|>][+-]?\d*\s*$")
+URL_TOKEN = re.compile(r"https?://[^\s>]+")
+NOT_ALLOWED = "comment is not a SAFETY note or a spec URL citation"
+DUPLICATE = "URL is already cited in this comment block"
 
 
 def yaml_comments(text):
@@ -51,29 +55,52 @@ def yaml_comments(text):
             block = len(line) - len(line.lstrip())
 
 
+def comment_block_violations(lines, marker, is_safety, is_citation, is_ignored):
+    """Yields (line number, line, reason) for one file's comments; a non-comment line ends a block."""
+    cited = set()
+    previous = None
+    for number, line in lines:
+        if previous is not None and number != previous + 1:
+            cited = set()
+        previous = number
+        if not line.strip().startswith(marker):
+            cited = set()
+            continue
+        if is_ignored(line) or is_safety(line):
+            continue
+        if not is_citation(line):
+            yield number, line, NOT_ALLOWED
+            continue
+        url = URL_TOKEN.search(line).group(0)
+        if url in cited:
+            yield number, line, DUPLICATE
+        cited.add(url)
+
+
 def violations(path):
     text = path.read_text(encoding="utf-8", errors="replace")
     suffix = path.suffix
     if suffix in SLASH_SUFFIXES:
-        for number, line in enumerate(text.splitlines(), 1):
-            stripped = line.strip()
-            if not stripped.startswith("//"):
-                continue
-            if SAFETY_SLASH.match(line) or URL_SLASH.match(line) or URL_DOC.match(line):
-                continue
-            yield number, line
+        yield from comment_block_violations(
+            enumerate(text.splitlines(), 1),
+            "//",
+            lambda line: SAFETY_SLASH.match(line) is not None,
+            lambda line: URL_SLASH.match(line) is not None or URL_DOC.match(line) is not None,
+            lambda line: False,
+        )
     elif suffix in HASH_SUFFIXES:
         lines = (
             yaml_comments(text)
             if suffix in (".yml", ".yaml")
             else enumerate(text.splitlines(), 1)
         )
-        for number, line in lines:
-            if not line.strip().startswith("#"):
-                continue
-            if SHEBANG.match(line) or SAFETY_HASH.match(line) or URL_HASH.match(line):
-                continue
-            yield number, line
+        yield from comment_block_violations(
+            lines,
+            "#",
+            lambda line: SAFETY_HASH.match(line) is not None,
+            lambda line: URL_HASH.match(line) is not None,
+            lambda line: SHEBANG.match(line) is not None,
+        )
 
 
 def main(roots):
@@ -94,8 +121,8 @@ def main(roots):
             continue
         if path.suffix not in SLASH_SUFFIXES | HASH_SUFFIXES:
             continue
-        for number, line in violations(path):
-            print(f"{relative}:{number}:{line}")
+        for number, line, reason in violations(path):
+            print(f"{relative}:{number}: {reason}:{line}")
             failures += 1
     return failures
 

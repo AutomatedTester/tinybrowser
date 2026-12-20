@@ -391,6 +391,76 @@ stores `indexedDB` entries verbatim.
 Both `parseStorageState` and `parseTabState` validate unknown input and throw
 `StateConversionError` with the exact failing path.
 
+## Snapshots
+
+A snapshot freezes a running browser and copies its Wasm linear memory. A
+restore writes that memory into a fresh engine instance, in this process or
+another one. Everything inside the engine comes back: user contexts, tabs, DOM,
+the JS heap, pending timers, cookies, and Web Storage. `bun run demo:snapshot`
+runs [examples/snapshot-demo.ts](examples/snapshot-demo.ts), which saves a
+snapshot to disk in one process and rehydrates five clones in a second one.
+
+```ts
+const snapshot = browser.prepareSnapshot({
+  mode: "live-tabs",
+  inFlightIo: "abort-pending",
+  dropRenderCaches: false,
+});
+browser.unfreezeSnapshot(); // or keep it frozen, or close it
+
+const clone = await restoreTinyBrowser({
+  ...hostOptions,
+  snapshot,
+  restore: {
+    clock: { kind: "keep-frozen" },
+    rng: { kind: "reseed-from-host" },
+  },
+});
+const context = clone.bindUserContext(snapshot.manifest.userContexts[0].id);
+const tab = context.bindTab(context.tabIds()[0]);
+```
+
+`prepareSnapshot` options:
+
+| Option | Values |
+| --- | --- |
+| `mode` | `boot-only` refuses any open user context or tab. `live-tabs` keeps them. Both refuse open CDP and WebDriver sessions, because those belong to host sockets. Close them first and open new ones after restore. |
+| `inFlightIo` | `fail-if-pending` refuses while a fetch, WebSocket, or file read is in flight. `abort-pending` fails each one the way a dropped network would (the fetch rejects with a `TypeError`, the WebSocket closes with code 1006) before freezing. The counts are in `manifest.abortedIo`. |
+| `dropRenderCaches` | Must be `false` for now. `true` is refused as `Unsupported`. |
+
+While frozen, every call on the browser, its contexts, and its tabs throws
+`SnapshotError` with reason `BrowserFrozen`, and the engine does no work.
+
+`restore` options:
+
+| Option | Values |
+| --- | --- |
+| `clock` | `keep-frozen` starts the guest clock at the moment of the snapshot, so a timer keeps its remaining delay. `advance-to-host` moves the guest clock forward to host time, so overdue timers fire on the first step. `set-explicit` with `epochMillis` sets `Date.now()` to that time. Guest monotonic time never goes backwards. |
+| `rng` | `keep-frozen` replays the same `Math.random()` sequence in every clone. `reseed-from-host` gives each clone fresh entropy. `set-seed` with a `u64` seed is reproducible across clones and runs. `crypto.getRandomValues()` always reads host entropy, so it differs in every clone. |
+| `logLevel` | Overrides the engine log level of the clone. |
+
+A restored engine has no JS handles to its contexts and tabs. List them with
+`userContextIds()` and `context.tabIds()` (or read `manifest.userContexts`),
+then bind them with `bindUserContext(id)` and `bindTab(id)`. Binding the same
+id twice returns the same object. An unknown id throws `BindError`. Prompt
+handlers and frame-event listeners live on the host side, so set them again on
+the bound objects.
+
+Contexts and tabs close only when asked: `close()`, `dispose()`, or `using`.
+Garbage collection of a handle never closes anything.
+
+`BrowserSnapshot` holds `memory`, `manifest`, `buildId` (SHA-256 of the core
+module), and `clock` (the guest clock at freeze time). A restore refuses a
+snapshot taken by a different build (`BuildMismatch`) before it writes any
+memory. To store a snapshot, write `memory` as bytes and encode the rest with
+`Schema.toCodecJson` over `SnapshotManifestSchema` and
+`GuestClockReadingSchema`, as the demo does.
+
+The guest clock is virtual per engine instance. A custom `Wasi` service gets
+it through `makeImports(clock)` and must read time only from it. If a host's
+monotonic clock runs behind the snapshot, the engine refuses the restore with
+`ClockWentBackwards`.
+
 ## Navigation
 
 `navigate`, `setContent`, `traverseHistory`, `reload`, and `restoreTabState` return a

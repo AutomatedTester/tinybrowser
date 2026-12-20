@@ -37,7 +37,8 @@ impl Drop for TempDir {
 fn the_installed_hook_records_a_panic_in_the_log_file() {
     let dir = TempDir::new();
     let path = dir.path().join("log");
-    logging::install(Level::Error, Some(path.clone()), || {
+    let sink = logging::NativeSink::new(Some(path.clone())).expect("sink");
+    logging::install(Level::Error, Box::new(sink), || {
         std::time::SystemTime::UNIX_EPOCH
     })
     .expect("install");

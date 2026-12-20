@@ -12,11 +12,15 @@ import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
-import { DomNodeError, ExtensionInstallError } from "../dist/index.js";
+import {
+  DomNodeError,
+  ExtensionInstallError,
+} from "../dist/index.js";
 import type {
   BrowserTab,
   DomRect,
   FetchLike,
+  LogLevel,
   PromptHandler,
   PromptRequest,
   StorageState,
@@ -3328,6 +3332,219 @@ describe("live Wasm memory", () => {
     }
   }, 120_000);
 });
+
+
+const STATELESS_WASI_IMPORTS = new Set([
+  "wasi:cli/environment#get-environment",
+  "wasi:clocks/monotonic-clock#now",
+  "wasi:clocks/wall-clock#now",
+  "wasi:random/insecure-seed#insecure-seed",
+  "wasi:random/random#get-random-bytes",
+  "wasi:random/random#get-random-u64",
+]);
+
+const ALLOWED_CORE_WASI_IMPORTS = new Set([
+  ...STATELESS_WASI_IMPORTS,
+  "wasi:cli/exit#exit",
+  "wasi:cli/exit#exit-with-code",
+  "wasi:cli/stderr#get-stderr",
+  "wasi:cli/stdin#get-stdin",
+  "wasi:cli/stdout#get-stdout",
+  "wasi:cli/terminal-input#[resource-drop]terminal-input",
+  "wasi:cli/terminal-output#[resource-drop]terminal-output",
+  "wasi:cli/terminal-stderr#get-terminal-stderr",
+  "wasi:cli/terminal-stdin#get-terminal-stdin",
+  "wasi:cli/terminal-stdout#get-terminal-stdout",
+  "wasi:clocks/monotonic-clock#subscribe-duration",
+  "wasi:filesystem/preopens#get-directories",
+  "wasi:filesystem/types#[method]descriptor.append-via-stream",
+  "wasi:filesystem/types#[method]descriptor.get-flags",
+  "wasi:filesystem/types#[method]descriptor.metadata-hash",
+  "wasi:filesystem/types#[method]descriptor.metadata-hash-at",
+  "wasi:filesystem/types#[method]descriptor.open-at",
+  "wasi:filesystem/types#[method]descriptor.read-via-stream",
+  "wasi:filesystem/types#[method]descriptor.stat",
+  "wasi:filesystem/types#[method]descriptor.stat-at",
+  "wasi:filesystem/types#[method]descriptor.write-via-stream",
+  "wasi:filesystem/types#[resource-drop]descriptor",
+  "wasi:io/error#[resource-drop]error",
+  "wasi:io/poll#[method]pollable.block",
+  "wasi:io/poll#[resource-drop]pollable",
+  "wasi:io/poll#poll",
+  "wasi:io/streams#[method]input-stream.read",
+  "wasi:io/streams#[method]input-stream.subscribe",
+  "wasi:io/streams#[method]output-stream.blocking-flush",
+  "wasi:io/streams#[method]output-stream.check-write",
+  "wasi:io/streams#[method]output-stream.subscribe",
+  "wasi:io/streams#[method]output-stream.write",
+  "wasi:io/streams#[resource-drop]input-stream",
+  "wasi:io/streams#[resource-drop]output-stream",
+]);
+
+function stripWasiVersion(moduleName: string): string {
+  const at = moduleName.indexOf("@");
+  return at >= 0 ? moduleName.slice(0, at) : moduleName;
+}
+
+describe("live Wasm logging", () => {
+  test("routes guest logs through onLog and honors logLevel", async () => {
+    const debugLogs: Array<{ level: LogLevel; message: string }> = [];
+    const debugBrowser = await launchLiveBrowser(WASM_DIRECTORY, {
+      logLevel: "debug",
+      onLog: (level, message) => {
+        debugLogs.push({ level, message });
+      },
+    });
+    try {
+      const context = debugBrowser.createUserContext();
+      const tab = context.createTab();
+      try {
+        await tab.setContent(
+          "<!doctype html><title>log</title><script>console.log(\"hi\")</script>",
+          "https://log.test/",
+          { waitUntil: "load" },
+        );
+      } finally {
+        tab.dispose();
+        context.dispose();
+      }
+    } finally {
+      await debugBrowser.close();
+    }
+    expect(debugLogs.length).toBeGreaterThan(0);
+    for (const entry of debugLogs) {
+      expect(["trace", "debug", "info", "warn", "error"]).toContain(entry.level);
+      expect(entry.message.length).toBeGreaterThan(0);
+    }
+
+    const errorLogs: Array<{ level: LogLevel; message: string }> = [];
+    const errorBrowser = await launchLiveBrowser(WASM_DIRECTORY, {
+      logLevel: "error",
+      onLog: (level, message) => {
+        errorLogs.push({ level, message });
+      },
+    });
+    try {
+      const context = errorBrowser.createUserContext();
+      const tab = context.createTab();
+      try {
+        await tab.setContent("<!doctype html><title>quiet</title>", "https://quiet.test/", {
+          waitUntil: "load",
+        });
+      } finally {
+        tab.dispose();
+        context.dispose();
+      }
+    } finally {
+      await errorBrowser.close();
+    }
+    expect(errorLogs.filter((entry) => entry.level !== "error")).toEqual([]);
+  });
+});
+
+describe("live Wasm WASI surface", () => {
+  test("core module imports only expected WASI functions and exposes one linear memory", () => {
+    const core = new WebAssembly.Module(
+      readFileSync(join(WASM_DIRECTORY, "tinybrowser.core.wasm")),
+    );
+    const imports = WebAssembly.Module.imports(core);
+    expect(imports.filter((entry) => entry.kind !== "function")).toEqual([]);
+    const unexpectedWasi = imports
+      .filter((entry) => entry.module.startsWith("wasi:"))
+      .map((entry) => `${stripWasiVersion(entry.module)}#${entry.name}`)
+      .filter((key) => !ALLOWED_CORE_WASI_IMPORTS.has(key));
+    expect(unexpectedWasi).toEqual([]);
+    const memories = WebAssembly.Module.exports(core).filter(
+      (entry) => entry.kind === "memory",
+    );
+    expect(memories.length).toBe(1);
+  });
+
+  test("live session invokes only stateless WASI imports", async () => {
+    const calledWasi = new Set<string>();
+    const logs: Array<{ level: LogLevel; message: string }> = [];
+    const browser = await launchLiveBrowser(WASM_DIRECTORY, {
+      logLevel: "debug",
+      onLog: (level, message) => {
+        logs.push({ level, message });
+      },
+      loadFonts: async () => [readFileSync(FONT_PATH)],
+      instantiate: (getCoreModule, imports) =>
+        instantiate(getCoreModule, imports, async (core, coreImports) => {
+          if (coreImports === undefined) return WebAssembly.instantiate(core);
+          const wrapped: WebAssembly.Imports = {};
+          for (const [moduleName, entries] of Object.entries(coreImports)) {
+            if (!moduleName.startsWith("wasi:")) {
+              wrapped[moduleName] = entries;
+              continue;
+            }
+            const normalized = stripWasiVersion(moduleName);
+            const wrappedEntries: Record<string, WebAssembly.ImportValue> = {};
+            for (const [name, value] of Object.entries(entries as Record<string, WebAssembly.ImportValue>)) {
+              if (typeof value === "function") {
+                wrappedEntries[name] = (...args: unknown[]) => {
+                  calledWasi.add(`${normalized}#${name}`);
+                  return (value as (...params: unknown[]) => unknown)(...args);
+                };
+              } else {
+                wrappedEntries[name] = value;
+              }
+            }
+            wrapped[moduleName] = wrappedEntries;
+          }
+          return WebAssembly.instantiate(core, wrapped);
+        }),
+    });
+    try {
+      const context = browser.createUserContext();
+      const tab = context.createTab();
+      try {
+        tab.setViewport(320, 180);
+        await tab.setContent(
+          `<!doctype html>
+          <body style="margin:0;width:320px;height:180px;background:#112233">
+          <p id="out"></p>
+          <script>
+            const bytes = new Uint8Array(16);
+            crypto.getRandomValues(bytes);
+            const t0 = Date.now();
+            const p0 = performance.now();
+            const r = Math.random();
+            console.log("wasi-audit", t0, p0, r);
+            setTimeout(() => {
+              document.getElementById("out").textContent = String(bytes.length);
+            }, 0);
+          </script>
+          </body>`,
+          "https://wasi-audit.test/",
+          { waitUntil: "load" },
+        );
+        expect(
+          await stepUntil(
+            tab,
+            "document.getElementById(\"out\").textContent",
+            (value) => value === "16",
+          ),
+        ).toBe("16");
+        const png = await tab.captureScreenshot({ width: 320, height: 180 });
+        expect(png.byteLength).toBeGreaterThan(0);
+      } finally {
+        tab.dispose();
+        context.dispose();
+      }
+    } finally {
+      await browser.close();
+    }
+
+    expect(logs.length).toBeGreaterThan(0);
+    expect(calledWasi.size).toBeGreaterThan(0);
+    const statefulCalls = [...calledWasi].filter(
+      (key) => !STATELESS_WASI_IMPORTS.has(key),
+    );
+    expect(statefulCalls).toEqual([]);
+  }, 60_000);
+});
+
 
 const BROWSER_MCP_EXTENSION = process.env.TINYBROWSER_BROWSER_MCP_EXTENSION;
 

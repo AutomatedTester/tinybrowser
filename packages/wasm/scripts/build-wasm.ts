@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   cpSync,
   existsSync,
@@ -21,6 +22,136 @@ const DEFAULT_COMPONENT = join(
   REPO_DIR,
   "target/wasm32-wasip2/release/tinybrowser_wasm.wasm",
 );
+
+const ALLOWED_WASI_IMPORTS = new Set([
+  "wasi:cli/environment#get-environment",
+  "wasi:cli/exit#exit",
+  "wasi:cli/exit#exit-with-code",
+  "wasi:cli/stderr#get-stderr",
+  "wasi:cli/stdin#get-stdin",
+  "wasi:cli/stdout#get-stdout",
+  "wasi:cli/terminal-input#[resource-drop]terminal-input",
+  "wasi:cli/terminal-output#[resource-drop]terminal-output",
+  "wasi:cli/terminal-stderr#get-terminal-stderr",
+  "wasi:cli/terminal-stdin#get-terminal-stdin",
+  "wasi:cli/terminal-stdout#get-terminal-stdout",
+  "wasi:clocks/monotonic-clock#now",
+  "wasi:clocks/monotonic-clock#subscribe-duration",
+  "wasi:clocks/wall-clock#now",
+  "wasi:filesystem/preopens#get-directories",
+  "wasi:filesystem/types#[method]descriptor.append-via-stream",
+  "wasi:filesystem/types#[method]descriptor.get-flags",
+  "wasi:filesystem/types#[method]descriptor.metadata-hash",
+  "wasi:filesystem/types#[method]descriptor.metadata-hash-at",
+  "wasi:filesystem/types#[method]descriptor.open-at",
+  "wasi:filesystem/types#[method]descriptor.read-via-stream",
+  "wasi:filesystem/types#[method]descriptor.stat",
+  "wasi:filesystem/types#[method]descriptor.stat-at",
+  "wasi:filesystem/types#[method]descriptor.write-via-stream",
+  "wasi:filesystem/types#[resource-drop]descriptor",
+  "wasi:io/error#[resource-drop]error",
+  "wasi:io/poll#[method]pollable.block",
+  "wasi:io/poll#[resource-drop]pollable",
+  "wasi:io/poll#poll",
+  "wasi:io/streams#[method]input-stream.read",
+  "wasi:io/streams#[method]input-stream.subscribe",
+  "wasi:io/streams#[method]output-stream.blocking-flush",
+  "wasi:io/streams#[method]output-stream.check-write",
+  "wasi:io/streams#[method]output-stream.subscribe",
+  "wasi:io/streams#[method]output-stream.write",
+  "wasi:io/streams#[resource-drop]input-stream",
+  "wasi:io/streams#[resource-drop]output-stream",
+  "wasi:random/insecure-seed#insecure-seed",
+  "wasi:random/random#get-random-bytes",
+  "wasi:random/random#get-random-u64",
+]);
+
+function stripWasiVersion(moduleName: string): string {
+  const at = moduleName.indexOf("@");
+  return at >= 0 ? moduleName.slice(0, at) : moduleName;
+}
+
+function verifyCoreWasmSurface(corePath: string): void {
+  const module = new WebAssembly.Module(readFileSync(corePath));
+  const imports = WebAssembly.Module.imports(module);
+  const nonFunctionImports = imports.filter((entry) => entry.kind !== "function");
+  if (nonFunctionImports.length > 0) {
+    throw new Error(
+      `build-wasm: unexpected non-function imports in core wasm: ${nonFunctionImports.map((entry) => `${entry.module}#${entry.name} (${entry.kind})`).join(", ")}`,
+    );
+  }
+  const unexpectedWasi = imports
+    .filter((entry) => entry.module.startsWith("wasi:"))
+    .map((entry) => `${stripWasiVersion(entry.module)}#${entry.name}`)
+    .filter((key) => !ALLOWED_WASI_IMPORTS.has(key));
+  if (unexpectedWasi.length > 0) {
+    throw new Error(
+      `build-wasm: unexpected WASI imports in core wasm: ${unexpectedWasi.join(", ")}`,
+    );
+  }
+  const exportedMemories = WebAssembly.Module.exports(module).filter(
+    (entry) => entry.kind === "memory",
+  );
+  if (exportedMemories.length !== 1) {
+    throw new Error(
+      `build-wasm: expected 1 exported linear memory in core wasm, found ${exportedMemories.length}`,
+    );
+  }
+}
+
+const BUILD_ID_SECTION = "tinybrowser:build-id";
+
+function unsignedLeb128(value: number): number[] {
+  const bytes: number[] = [];
+  let remaining = value;
+  do {
+    let byte = remaining & 0x7f;
+    remaining >>>= 7;
+    if (remaining !== 0) byte |= 0x80;
+    bytes.push(byte);
+  } while (remaining !== 0);
+  return bytes;
+}
+
+// https://webassembly.github.io/spec/core/binary/modules.html#custom-section
+function customSection(name: string, payload: Uint8Array): Uint8Array {
+  const nameBytes = new TextEncoder().encode(name);
+  const content = [
+    ...unsignedLeb128(nameBytes.byteLength),
+    ...nameBytes,
+    ...payload,
+  ];
+  return Uint8Array.from([0x00, ...unsignedLeb128(content.length), ...content]);
+}
+
+function stampBuildId(corePath: string): string {
+  const core = readFileSync(corePath);
+  const existing = WebAssembly.Module.customSections(
+    new WebAssembly.Module(core),
+    BUILD_ID_SECTION,
+  );
+  if (existing.length !== 0) {
+    throw new Error(`build-wasm: ${corePath} already has a ${BUILD_ID_SECTION} section`);
+  }
+  const digest = createHash("sha256").update(core).digest();
+  writeFileSync(
+    corePath,
+    Buffer.concat([core, customSection(BUILD_ID_SECTION, digest)]),
+  );
+  const stamped = WebAssembly.Module.customSections(
+    new WebAssembly.Module(readFileSync(corePath)),
+    BUILD_ID_SECTION,
+  );
+  const [section] = stamped;
+  if (
+    stamped.length !== 1 ||
+    section === undefined ||
+    !Buffer.from(section).equals(digest)
+  ) {
+    throw new Error(`build-wasm: ${BUILD_ID_SECTION} section did not round-trip`);
+  }
+  return digest.toString("hex");
+}
 
 function firstExisting(candidates: Array<string | undefined>): string | undefined {
   for (const candidate of candidates) {
@@ -184,6 +315,10 @@ if (!existsSync(componentPath)) {
         WASM_MODULE_DECLARATION,
       );
     }
+
+    verifyCoreWasmSurface(join(WASM_DIR, "tinybrowser.core.wasm"));
+    const buildId = stampBuildId(join(WASM_DIR, "tinybrowser.core.wasm"));
+    console.log(`build-wasm: build id ${buildId}`);
 
     const entrySize = statSync(join(WASM_DIR, "tinybrowser.js")).size;
     const coreSize = statSync(join(WASM_DIR, "tinybrowser.core.wasm")).size;

@@ -1,0 +1,13 @@
+id: ts-wasi-clock-imports-only-in-wasi
+valid:
+  - |
+    const imports = { ...wasiService.makeImports(clock), [HOST_INTERFACE]: host };
+  - |
+    const name = "wasi:random/random";
+invalid:
+  - |
+    const imports = { ...wasi, "wasi:clocks/monotonic-clock": { now: () => 0n } };
+  - |
+    imports["wasi:clocks/wall-clock"] = shifted;
+  - |
+    const key = `wasi:clocks/${name}`;

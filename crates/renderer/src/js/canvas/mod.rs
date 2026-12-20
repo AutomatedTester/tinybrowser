@@ -1453,7 +1453,6 @@ fn round_rect_radius(value: &Value<'_>) -> Result<Option<(f32, f32)>> {
 }
 
 // https://html.spec.whatwg.org/multipage/canvas.html#canvasfillrule
-// https://html.spec.whatwg.org/multipage/canvas.html#canvasfillrule
 // https://webidl.spec.whatwg.org/#js-overloads
 fn fill_rule<'js>(ctx: &Ctx<'js>, rule: Option<Value<'js>>) -> Result<bool> {
     let Some(rule) = rule.filter(|rule| !rule.is_undefined()) else {

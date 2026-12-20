@@ -42,6 +42,10 @@ export type PromptOutcome =
   | { tag: "accepted"; val: string | undefined }
   | { tag: "dismissed" };
 
+export type LogLevel = "error" | "warn" | "info" | "debug" | "trace";
+
+export type LogHandler = (level: LogLevel, message: string) => void;
+
 // https://websockets.spec.whatwg.org/#websocket-opening-handshake
 export interface WebsocketRequest {
   id: bigint;
@@ -463,6 +467,10 @@ export interface RawOpenedTab {
 }
 
 export interface RawUserContext extends Partial<Disposable> {
+  id(): string;
+  tabIds(): BigUint64Array;
+  bindTab(id: bigint): RawTab;
+  close(): void;
   createTab(): RawTab;
   userAgent(): string;
   getCookies(): WitCookie[];
@@ -541,6 +549,7 @@ export interface RawTab extends Partial<Disposable> {
   windowId(): bigint | undefined;
   windowOpener(): bigint | undefined;
   isClosed(): boolean;
+  close(): void;
 }
 
 export interface RawBrowserOptions {
@@ -607,6 +616,77 @@ export interface RawExtensionAction {
   enabled: boolean;
 }
 
+type RawSnapshotMode = "boot-only" | "live-tabs";
+
+type RawInFlightIoPolicy = "fail-if-pending" | "abort-pending";
+
+export type RawRngRestorePolicy =
+  | { tag: "keep-frozen" }
+  | { tag: "reseed-from-host" }
+  | { tag: "set-seed"; val: bigint };
+
+export interface RawPrepareSnapshotOptions {
+  mode: RawSnapshotMode;
+  inFlightIo: RawInFlightIoPolicy;
+  dropRenderCaches: boolean;
+}
+
+export interface RawRestoreSnapshotOptions {
+  expectedFormatVersion: number;
+  rng: RawRngRestorePolicy;
+  logLevel?: string;
+}
+
+interface RawInFlightIoCounts {
+  fetches: number;
+  websockets: number;
+  fileReads: number;
+  extensionReads: number;
+}
+
+interface RawSnapshotUserContext {
+  id: string;
+  tabs: BigUint64Array;
+}
+
+export interface RawSnapshotManifest {
+  formatVersion: number;
+  mode: RawSnapshotMode;
+  extensionCount: number;
+  fontFamilyCount: number;
+  userContexts: RawSnapshotUserContext[];
+  abortedIo: RawInFlightIoCounts;
+}
+
+interface RawOpenResourcesCounts {
+  userContexts: number;
+  tabs: number;
+  cdpSessions: number;
+  webdriverSessions: number;
+}
+
+interface RawFormatVersionMismatch {
+  expected: number;
+  actual: number;
+}
+
+export type RawSnapshotError =
+  | { tag: "open-resources"; val: RawOpenResourcesCounts }
+  | { tag: "in-flight-io"; val: RawInFlightIoCounts }
+  | { tag: "already-frozen" }
+  | { tag: "not-frozen" }
+  | { tag: "no-snapshot-root" }
+  | { tag: "format-version-mismatch"; val: RawFormatVersionMismatch }
+  | { tag: "clock-went-backwards"; val: bigint }
+  | { tag: "reseed-failed"; val: string }
+  | { tag: "unsupported"; val: string }
+  | { tag: "invalid-option"; val: string };
+
+export type RawBindError =
+  | { tag: "no-such-user-context"; val: string }
+  | { tag: "no-such-tab"; val: bigint }
+  | { tag: "frozen" };
+
 export interface RawBrowser extends Partial<Disposable> {
   createUserContext(options: RawUserContextOptions): RawUserContext;
   createCdpSession(targetTab?: bigint): RawCdpSession;
@@ -632,6 +712,10 @@ export interface RawBrowser extends Partial<Disposable> {
   cdpJsonVersion(wsHost: string): string;
   cdpJsonList(wsHost: string): string;
   cdpJsonProtocol(): string;
+  prepareSnapshot?(options: RawPrepareSnapshotOptions): RawSnapshotManifest;
+  unfreezeSnapshot?(): void;
+  userContextIds(): string[];
+  bindUserContext(id: string): RawUserContext;
 }
 
 export interface RawBrowserConstructor {
@@ -703,6 +787,7 @@ export type WebDriverCoreOutbound =
 
 export interface RawEngine {
   Browser: RawBrowserConstructor;
+  restoreSnapshot?(options: RawRestoreSnapshotOptions): RawBrowser;
 }
 
 export interface EngineExports {

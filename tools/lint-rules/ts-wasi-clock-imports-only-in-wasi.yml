@@ -1,0 +1,18 @@
+id: ts-wasi-clock-imports-only-in-wasi
+language: Ts
+severity: error
+message: Only wasi.ts may name a wasi:clocks import; anywhere else bypasses the per-instance GuestClock and breaks snapshot clock continuity.
+note: Read time through the GuestClock that makeHostLayer passes to Wasi.makeImports, and change clock wiring in packages/wasm/src/wasi.ts.
+files:
+  - packages/wasm/src/**/*.ts
+ignores:
+  - packages/wasm/src/wasi.ts
+metadata:
+  ignore-reasons:
+    packages/wasm/src/wasi.ts: "builds the WASI clock imports from the GuestClock it is given"
+rule:
+  any:
+    - kind: string
+      regex: "^[\"']wasi:clocks/"
+    - kind: template_string
+      regex: "^`wasi:clocks/"

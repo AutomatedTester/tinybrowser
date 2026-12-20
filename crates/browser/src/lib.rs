@@ -19,6 +19,7 @@ mod link;
 mod manager;
 mod navigable;
 mod network;
+#[cfg(not(target_family = "wasm"))]
 pub mod private_fs;
 mod profile;
 mod prompt;
@@ -44,7 +45,7 @@ pub use actor::{
 pub use automation::{AutomationSession, AutomationSessionId};
 pub use browser::{
     Browser, BrowserError, BrowserHandle, BrowserLifecycleEvent, BrowserOpenError, BrowserOptions,
-    ExtensionServiceWorker,
+    ExtensionServiceWorker, ReseedRandomError,
 };
 pub use carrier::{RendererCarrier, RendererLink};
 pub use config::{

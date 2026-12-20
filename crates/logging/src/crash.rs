@@ -11,8 +11,6 @@
     )
 )]
 
-use std::io::Write as _;
-
 #[expect(
     clippy::disallowed_methods,
     reason = "this is the one hook AGENTS.md allows: it writes the panic line synchronously before the abort"
@@ -45,59 +43,5 @@ fn record(logger: &crate::Logger, info: &std::panic::PanicHookInfo<'_>) {
         "panic",
         format_args!("{location} {message}"),
     );
-    crate::write_console(&line);
-    if let Some(path) = logger.file.as_ref().map(crate::file::FileSink::path) {
-        append(path, &line);
-    }
-}
-
-fn append(path: &std::path::Path, line: &str) {
-    if let Ok(mut file) = crate::file::open(path) {
-        let _ = file.write_all(line.as_bytes());
-        let _ = file.flush();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::append;
-    use std::path::{Path, PathBuf};
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(prefix: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "tinybrowser-{prefix}-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos()
-            ));
-            std::fs::create_dir_all(&dir).expect("temp dir");
-            Self(dir)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn appends_to_an_existing_file() {
-        let dir = TempDir::new("crash");
-        let path = dir.path().join("log");
-        std::fs::write(&path, "existing\n").expect("seed");
-        append(&path, "crash line\n");
-        append(&path, "second line\n");
-        let contents = std::fs::read_to_string(&path).expect("read");
-        assert_eq!(contents, "existing\ncrash line\nsecond line\n");
-    }
+    logger.sink.emit_crash(crate::Level::Error, &line);
 }

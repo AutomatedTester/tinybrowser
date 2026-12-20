@@ -4,8 +4,14 @@ import { join } from "node:path";
 
 import { headerWebSocket } from "../dist/index.js";
 import type { FetchLike, WasiSinks } from "../dist/index.js";
-import { createTinyBrowser } from "../dist/promise/index.js";
-import type { TinyBrowserOptions, TinyBrowserPromise } from "../dist/promise/index.js";
+import { createTinyBrowser, restoreTinyBrowser } from "../dist/promise/index.js";
+import type {
+  BrowserSnapshot,
+  RestoreSnapshotOptions,
+  RestoreTinyBrowserOptions,
+  TinyBrowserOptions,
+  TinyBrowserPromise,
+} from "../dist/promise/index.js";
 import { instantiate } from "../dist/wasm/tinybrowser.js";
 import { waitUntil } from "./test-support.js";
 
@@ -19,6 +25,42 @@ export type LiveLaunchOptions = Partial<TinyBrowserOptions> & {
   wasi?: WasiSinks;
   fetch?: FetchLike;
 };
+
+export async function loadCoreModuleBytes(
+  directory: string,
+): Promise<Record<string, Uint8Array>> {
+  const modules = await Promise.all(
+    CORE_MODULES.map(
+      async (name) =>
+        [name, await readFile(join(directory, name))] as const,
+    ),
+  );
+  return Object.fromEntries(modules);
+}
+
+export type LiveRestoreOptions = Partial<
+  Omit<RestoreTinyBrowserOptions, "snapshot" | "restore">
+> & {
+  snapshot: BrowserSnapshot;
+  restore: RestoreSnapshotOptions;
+  wasi?: WasiSinks;
+  fetch?: FetchLike;
+};
+
+export async function restoreLiveBrowser(
+  directory: string,
+  options: LiveRestoreOptions,
+): Promise<TinyBrowserPromise> {
+  const bytes = await loadCoreModuleBytes(directory);
+  return restoreTinyBrowser({
+    instantiate,
+    module: { bytes },
+    fetch: globalThis.fetch,
+    webSocket: headerWebSocket,
+    files: {},
+    ...options,
+  });
+}
 
 export async function launchLiveBrowser(
   directory: string,

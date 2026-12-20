@@ -6,9 +6,10 @@
         "src/index.ts",
         "src/promise/index.ts",
         "src/instantiate.ts",
-        "src/wasi-entry.ts"
+        "src/wasi-entry.ts",
+        "examples/*.ts"
       ],
-      "project": ["src/**/*.ts", "test/**/*.ts", "scripts/**/*.ts"],
+      "project": ["src/**/*.ts", "test/**/*.ts", "scripts/**/*.ts", "examples/**/*.ts"],
       "ignore": ["src/driver.ts"],
       "ignoreDependencies": ["@bytecodealliance/jco", "binaryen"]
     },

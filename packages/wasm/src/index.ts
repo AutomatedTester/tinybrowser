@@ -30,6 +30,8 @@ export type {
   InputEvent,
   KeyEventPayload,
   KeyInput,
+  LogHandler,
+  LogLevel,
   NavigationReason,
   NavigationResponse,
   NavigationResult,
@@ -101,7 +103,7 @@ export type {
   WitStorageState,
   WitTabState,
 } from "./types.js";
-export type { Instantiate } from "./instantiate.js";
+export type { Instantiate, InstantiateCore } from "./instantiate.js";
 export {
   BrowserDisposedError,
   DomNodeError,
@@ -144,6 +146,7 @@ export type {
   IdleOptions,
   NavigationOptions,
   OpenedTab,
+  RestoreTinyBrowserOptions,
   TinyBrowserOptions,
 } from "./driver.js";
 
@@ -214,3 +217,41 @@ export type {
   WasiService,
   WasiSinks,
 } from "./wasi.js";
+
+export {
+  BUILD_ID_BYTES,
+  BUILD_ID_SECTION,
+  BindError,
+  BindErrorReasonSchema,
+  ClockRestorePolicySchema,
+  GuestClockReadingSchema,
+  InFlightIoCountsSchema,
+  InFlightIoPolicySchema,
+  OpenResourcesCountsSchema,
+  PrepareSnapshotOptionsSchema,
+  RngRestorePolicySchema,
+  SNAPSHOT_FORMAT_VERSION,
+  SnapshotError,
+  SnapshotErrorReasonSchema,
+  SnapshotManifestSchema,
+  SnapshotModeSchema,
+  SnapshotUserContextSchema,
+  WASM_PAGE_BYTES,
+} from "./snapshot.js";
+export type {
+  BindErrorReason,
+  BrowserSnapshot,
+  ClockRestorePolicy,
+  GuestClockReading,
+  InFlightIoCounts,
+  InFlightIoPolicy,
+  OpenResourcesCounts,
+  PrepareSnapshotOptions,
+  RestoreSnapshotOptions,
+  RngRestorePolicy,
+  SnapshotErrorReason,
+  SnapshotManifest,
+  SnapshotMode,
+  SnapshotUserContext,
+} from "./snapshot.js";
+export { GuestClock } from "./guest-clock.js";

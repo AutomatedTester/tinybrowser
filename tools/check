@@ -130,7 +130,7 @@ run_typescript() {
       || status=1
   done
   "$bin/effect-tsgo" oxlint --type-aware \
-    packages/wasm/src packages/wasm/test packages/wasm/scripts \
+    packages/wasm/src packages/wasm/test packages/wasm/scripts packages/wasm/examples \
     packages/sdk/src packages/sdk/test tools/protocol-codegen/src \
     packages/cli/bin packages/cli/scripts packages/cli/test \
     apps/executor || status=1

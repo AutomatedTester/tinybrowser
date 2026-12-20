@@ -59,6 +59,7 @@ impl WorkerId {
 // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkerHosting {
+    #[cfg(not(target_family = "wasm"))]
     Threads,
     Cooperative,
 }
@@ -67,7 +68,15 @@ impl WorkerHosting {
     // https://fetch.spec.whatwg.org/#synchronous-flag — cooperative hosting runs every worker on the one thread that also answers the host, so a synchronous network call would wait for the thread that must settle it.
     #[must_use]
     pub const fn allows_blocking_network(self) -> bool {
-        matches!(self, Self::Threads)
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = self;
+            false
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            matches!(self, Self::Threads)
+        }
     }
 }
 
@@ -345,11 +354,13 @@ pub(crate) enum WorkerRequest {
 }
 
 // https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
+#[cfg(not(target_family = "wasm"))]
 struct RunningRealm<'a> {
     directory: &'a WorkerDirectory,
     worker: WorkerId,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl<'a> RunningRealm<'a> {
     fn start(directory: &'a WorkerDirectory, created: &CreatedWorker) -> Self {
         signal_worker_started(directory, created);
@@ -360,6 +371,7 @@ impl<'a> RunningRealm<'a> {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Drop for RunningRealm<'_> {
     fn drop(&mut self) {
         signal_worker_stopped(self.directory, self.worker);
@@ -486,6 +498,10 @@ pub(crate) enum WorkerCommand {
     ServiceWorkerEvent(Box<service_workers::ServiceWorkerEvent>),
     // https://developer.chrome.com/docs/extensions/reference/api — the browser hands a chrome.* event to the extension's worker global
     ExtensionEvent(Box<crate::ExtensionApiEvent>),
+    // https://tc39.es/ecma262/#sec-math.random
+    ReseedRandom {
+        seed: u64,
+    },
     Wake,
     Terminate,
 }
@@ -544,6 +560,7 @@ struct WorkerThreadState {
 }
 
 impl WorkerThreadState {
+    #[cfg(not(target_family = "wasm"))]
     fn clone_shared(&self) -> Self {
         Self {
             terminate: Arc::clone(&self.terminate),
@@ -685,6 +702,7 @@ impl WorkerDirectory {
         let startup_guard = BusyGuard::acquire(&state.active, &state.wake);
         match self.hosting {
             // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
+            #[cfg(not(target_family = "wasm"))]
             WorkerHosting::Threads => {
                 let directory = Arc::clone(self);
                 let thread_state = state.clone_shared();
@@ -787,6 +805,11 @@ impl WorkerHandle {
             guard: BusyGuard::acquire(&self.active, &self.wake),
         };
         self.commands.send(queued).is_ok()
+    }
+
+    // https://tc39.es/ecma262/#sec-math.random
+    pub(crate) fn send_reseed_random(&mut self, seed: u64) {
+        self.send(WorkerCommand::ReseedRandom { seed });
     }
 
     pub(crate) fn queue_broadcast(
@@ -923,6 +946,11 @@ pub(crate) struct InlineWorker {
 }
 
 impl InlineWorker {
+    // https://tc39.es/ecma262/#sec-math.random
+    pub(crate) fn reseed_random(&self, seed: u64) {
+        self.js_runtime.reseed_random(seed);
+    }
+
     pub(crate) fn new(directory: &Arc<WorkerDirectory>, start: InlineStart) -> Self {
         let js_runtime = SharedJsRuntime::new(directory.time_zone());
         let runtime = directory.thread_runtime(js_runtime.handle());
@@ -1235,6 +1263,7 @@ enum InitialScript {
 }
 
 // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
+#[cfg(not(target_family = "wasm"))]
 fn await_script_dial(
     created: &CreatedWorker,
     runtime: &FrameRuntime,
@@ -1318,6 +1347,7 @@ fn report_worker_load_failure(created: &CreatedWorker, runtime: &FrameRuntime) {
     runtime.push_worker_request_waking(request);
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn run_worker(
     created: &CreatedWorker,
     directory: &Arc<WorkerDirectory>,
@@ -1413,6 +1443,7 @@ fn run_worker(
     );
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn run_worker_loop(
     worker: &mut Worker,
     runtime: &FrameRuntime,
@@ -1793,6 +1824,7 @@ impl Worker {
             .forget_endpoints(endpoints);
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn drain_until_idle(&mut self, terminate: &Arc<AtomicBool>) -> bool {
         let mut ran = false;
         while !terminate.load(Ordering::Acquire) {
@@ -1871,6 +1903,9 @@ impl Worker {
                         WorkerTask::Extension(event),
                     );
                 }
+            }
+            WorkerCommand::ReseedRandom { seed } => {
+                self.world.borrow().runtime.js_runtime.reseed_random(seed);
             }
             WorkerCommand::ScriptLoaded { .. } | WorkerCommand::Wake | WorkerCommand::Terminate => {
             }
