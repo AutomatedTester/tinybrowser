@@ -19,6 +19,7 @@ mod link;
 mod manager;
 mod navigable;
 mod network;
+#[cfg(not(target_family = "wasm"))]
 pub mod private_fs;
 mod profile;
 mod prompt;

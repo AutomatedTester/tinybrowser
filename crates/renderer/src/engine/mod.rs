@@ -187,7 +187,16 @@ impl Engine {
         identity: net::ValidIdentity,
         fonts: &crate::Fonts,
     ) -> Self {
-        let group = EngineGroup::new(fonts, WorkerHosting::Threads);
+        let group = {
+            #[cfg(target_family = "wasm")]
+            {
+                EngineGroup::new(fonts, WorkerHosting::Cooperative)
+            }
+            #[cfg(not(target_family = "wasm"))]
+            {
+                EngineGroup::new(fonts, WorkerHosting::Threads)
+            }
+        };
         Self::in_group(&group, services, stop, wake, identity)
     }
 

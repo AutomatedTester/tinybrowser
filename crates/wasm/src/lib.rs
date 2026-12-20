@@ -6,6 +6,7 @@ mod host_files;
 mod host_transport;
 mod identity;
 mod input;
+mod log_sink;
 mod protocol;
 mod runtime;
 mod tab;

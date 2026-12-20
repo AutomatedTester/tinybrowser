@@ -22,9 +22,9 @@ use url::Url;
 use crate::assignment::{Assignment, RendererWake};
 use crate::browser::{BrowserLifecycleEvent, LifecycleNotifier, TabRegistry};
 use crate::context::{PartitionServices, UserContextId};
-use crate::download::{
-    self, DownloadFile, DownloadFinished, DownloadId, DownloadOutcome, DownloadStarted,
-};
+#[cfg(not(target_family = "wasm"))]
+use crate::download::DownloadFile;
+use crate::download::{self, DownloadFinished, DownloadId, DownloadOutcome, DownloadStarted};
 use crate::exchange::{self, Queue, RequestId, ServerInput};
 use crate::frames::{FrameInfo, MainSpace};
 use crate::history::{
@@ -4070,6 +4070,13 @@ impl DownloadJob {
 }
 
 // https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download
+#[cfg(target_family = "wasm")]
+fn save_bytes(_folder: &std::path::Path, _name: &str, _body: &[u8]) -> DownloadOutcome {
+    DownloadOutcome::Canceled
+}
+
+// https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download
+#[cfg(not(target_family = "wasm"))]
 fn save_bytes(folder: &std::path::Path, name: &str, body: &[u8]) -> DownloadOutcome {
     let saved = DownloadFile::create(folder, name).and_then(|mut file| {
         file.write(body)?;
@@ -4087,6 +4094,18 @@ fn save_bytes(folder: &std::path::Path, name: &str, body: &[u8]) -> DownloadOutc
 }
 
 // https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download — an HTTP error status cancels the download, as in Chromium.
+#[cfg(target_family = "wasm")]
+async fn save_response(
+    _network: &TabNetworkHandle,
+    _outcome: NavOutcome,
+    _folder: &std::path::Path,
+    _name: &str,
+) -> DownloadOutcome {
+    DownloadOutcome::Canceled
+}
+
+// https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download — an HTTP error status cancels the download, as in Chromium.
+#[cfg(not(target_family = "wasm"))]
 async fn save_response(
     network: &TabNetworkHandle,
     outcome: NavOutcome,

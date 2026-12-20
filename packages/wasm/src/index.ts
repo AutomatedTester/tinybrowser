@@ -30,6 +30,8 @@ export type {
   InputEvent,
   KeyEventPayload,
   KeyInput,
+  LogHandler,
+  LogLevel,
   NavigationReason,
   NavigationResponse,
   NavigationResult,

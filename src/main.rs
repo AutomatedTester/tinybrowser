@@ -154,11 +154,8 @@ fn install_logger(
     log: &LogConfig,
     default_file: Option<PathBuf>,
 ) -> Result<(), logging::InstallError> {
-    logging::install(
-        log.level,
-        log.file.clone().or(default_file),
-        SystemTime::now,
-    )
+    let sink = logging::NativeSink::new(log.file.clone().or(default_file))?;
+    logging::install(log.level, Box::new(sink), SystemTime::now)
 }
 
 fn flush_logs() {

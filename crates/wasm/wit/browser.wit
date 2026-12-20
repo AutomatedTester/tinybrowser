@@ -119,6 +119,14 @@ interface types {
         session,
     }
 
+    enum log-level {
+        error,
+        warn,
+        info,
+        debug,
+        trace,
+    }
+
     record installed-extension {
         id: string,
         name: string,
@@ -141,7 +149,16 @@ interface types {
 }
 
 interface host {
-    use types.{fetch-request, prompt-kind, prompt-outcome, websocket-message, websocket-request};
+    use types.{
+        fetch-request,
+        log-level,
+        prompt-kind,
+        prompt-outcome,
+        websocket-message,
+        websocket-request,
+    };
+
+    log: func(level: log-level, message: string);
 
     start-fetch: func(request: fetch-request) -> bool;
 

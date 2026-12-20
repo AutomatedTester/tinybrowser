@@ -48,16 +48,23 @@ impl FileSink {
         Ok(Self { tx, path })
     }
 
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
-    }
-
     pub(crate) fn send(&self, line: String) -> SendOutcome {
         queue_line(&self.tx, line)
     }
 
+    pub(crate) fn append_synchronously(&self, line: &str) {
+        append_path(&self.path, line);
+    }
+
     pub(crate) fn flush(&self) -> FlushOutcome {
         flush_sink(&self.tx)
+    }
+}
+
+pub(crate) fn append_path(path: &Path, line: &str) {
+    if let Ok(mut file) = open(path) {
+        let _ = file.write_all(line.as_bytes());
+        let _ = file.flush();
     }
 }
 
@@ -239,6 +246,19 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(1);
         drop(rx);
         assert_eq!(flush_sink(&tx), FlushOutcome::Disconnected);
+    }
+
+    #[test]
+    fn crash_appends_to_an_existing_file() {
+        let (dir, path) = temp_path("crash");
+        fs::write(&path, "existing\n").expect("seed");
+        append_path(&path, "crash line\n");
+        append_path(&path, "second line\n");
+        assert_eq!(
+            fs::read_to_string(&path).expect("read"),
+            "existing\ncrash line\nsecond line\n"
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

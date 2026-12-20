@@ -42,6 +42,10 @@ export type PromptOutcome =
   | { tag: "accepted"; val: string | undefined }
   | { tag: "dismissed" };
 
+export type LogLevel = "error" | "warn" | "info" | "debug" | "trace";
+
+export type LogHandler = (level: LogLevel, message: string) => void;
+
 // https://websockets.spec.whatwg.org/#websocket-opening-handshake
 export interface WebsocketRequest {
   id: bigint;

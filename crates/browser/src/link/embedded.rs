@@ -179,6 +179,7 @@ struct ClientInner {
     services: Arc<dyn SyncServiceHost>,
     pending: Mutex<HashMap<RequestId, Pending>>,
     next: AtomicU64,
+    #[cfg(not(target_family = "wasm"))]
     session_thread: std::thread::ThreadId,
 }
 
@@ -275,6 +276,28 @@ impl HostClient for EmbeddedClient {
 
     // https://fetch.spec.whatwg.org/#synchronous-flag — the session thread routes dial replies to their completions, so a network blocking dial issued on it can never be settled and fails now instead of waiting out the deadline; a worker thread blocks on its own completion while the session thread keeps routing.
     // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/extension_protocols.cc — an extension package is already in memory, so a module worker's blocking import is served from it without a network round trip.
+    #[cfg(target_family = "wasm")]
+    fn dial_blocking(
+        &self,
+        assignment: RendererAssignmentId,
+        request: DialRequest,
+        _timeout: std::time::Duration,
+    ) -> Result<renderer::DialOutcome, DialFailure> {
+        if request.url.scheme() != crate::extension::EXTENSION_SCHEME {
+            return Err(DialFailure::Connect);
+        }
+        match self.inner.services.call(
+            assignment,
+            ServiceCall::Network(NetworkCall::Dial(Box::new(request))),
+        ) {
+            Some(ServiceReply::Dial(outcome)) => *outcome,
+            Some(_) | None => Err(DialFailure::Connect),
+        }
+    }
+
+    // https://fetch.spec.whatwg.org/#synchronous-flag — the session thread routes dial replies to their completions, so a network blocking dial issued on it can never be settled and fails now instead of waiting out the deadline; a worker thread blocks on its own completion while the session thread keeps routing.
+    // https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/extension_protocols.cc — an extension package is already in memory, so a module worker's blocking import is served from it without a network round trip.
+    #[cfg(not(target_family = "wasm"))]
     fn dial_blocking(
         &self,
         assignment: RendererAssignmentId,
@@ -346,6 +369,7 @@ impl Drive {
                 services,
                 pending: Mutex::new(HashMap::new()),
                 next: AtomicU64::new(1),
+                #[cfg(not(target_family = "wasm"))]
                 session_thread: std::thread::current().id(),
             }),
             expose_gc,

@@ -12,6 +12,7 @@ import type {
   FetchRequest,
   FrameEvent,
   FrameInfo,
+  LogLevel,
   NavigationResponse,
   NodeHandle,
   NodeState,
@@ -87,6 +88,8 @@ export interface MockState {
   cancelFetchCalls: bigint[];
   startFetch: ((request: FetchRequest) => boolean) | undefined;
   cancelFetch: ((id: bigint) => void) | undefined;
+  log: ((level: LogLevel, message: string) => void) | undefined;
+  logCalls: Array<{ level: LogLevel; message: string }>;
   stopCalls: number;
   nextFetchId: bigint;
   nextOwner: bigint;
@@ -810,6 +813,8 @@ export function createMockState(scenario: MockScenario = {}): MockState {
     cancelFetchCalls: [],
     startFetch: undefined,
     cancelFetch: undefined,
+    log: undefined,
+    logCalls: [],
     stopCalls: 0,
     nextFetchId: 1n,
     nextOwner: 1n,
@@ -1019,10 +1024,12 @@ export function createMockInstantiate(
     const startFetch: unknown = Reflect.get(host, "startFetch");
     const cancelFetch: unknown = Reflect.get(host, "cancelFetch");
     const userPrompt: unknown = Reflect.get(host, "userPrompt");
+    const log: unknown = Reflect.get(host, "log");
     if (
       typeof startFetch !== "function" ||
       typeof cancelFetch !== "function" ||
-      typeof userPrompt !== "function"
+      typeof userPrompt !== "function" ||
+      typeof log !== "function"
     ) {
       throw new Error("mock instantiate is missing host functions");
     }
@@ -1040,6 +1047,10 @@ export function createMockInstantiate(
         message,
         defaultValue,
       ]) as PromptOutcome;
+    };
+    state.log = (level: LogLevel, message: string) => {
+      state.logCalls.push({ level, message });
+      Reflect.apply(log, host, [level, message]);
     };
     return {
       engine,

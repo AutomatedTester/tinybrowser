@@ -68,11 +68,15 @@ fn log_level(value: &str) -> Result<Level, String> {
 }
 
 fn install_logger(level: Level) -> Result<(), String> {
-    match logging::install(level, None, SystemTime::now) {
+    match logging::install(
+        level,
+        Box::new(crate::log_sink::HostLogSink::new()),
+        SystemTime::now,
+    ) {
         Ok(()) => Ok(()),
-        Err(logging::InstallError::AlreadyInstalled) if logging::level() == Some(level) => Ok(()),
         Err(logging::InstallError::AlreadyInstalled) => {
-            Err("logLevel cannot change after the first TinyBrowser is created".to_owned())
+            logging::set_level(level);
+            Ok(())
         }
         Err(error) => Err(format!("logLevel: {error}")),
     }

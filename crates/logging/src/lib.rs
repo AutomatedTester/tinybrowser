@@ -1,13 +1,18 @@
 mod crash;
+#[cfg(not(target_family = "wasm"))]
 mod file;
 mod format;
+#[cfg(not(target_family = "wasm"))]
+mod native;
+#[cfg(not(target_family = "wasm"))]
+pub use native::NativeSink;
 
 use std::fmt;
-use std::io::{self, Write as _};
+use std::io;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::SystemTime;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -28,6 +33,27 @@ impl Level {
             Self::Info => "INFO",
             Self::Debug => "DEBUG",
             Self::Trace => "TRACE",
+        }
+    }
+
+    const fn code(self) -> u8 {
+        match self {
+            Self::Error => 0,
+            Self::Warn => 1,
+            Self::Info => 2,
+            Self::Debug => 3,
+            Self::Trace => 4,
+        }
+    }
+
+    const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Error),
+            1 => Some(Self::Warn),
+            2 => Some(Self::Info),
+            3 => Some(Self::Debug),
+            4 => Some(Self::Trace),
+            _ => None,
         }
     }
 }
@@ -78,6 +104,12 @@ pub enum FlushOutcome {
     Disconnected,
 }
 
+pub trait Sink: Send + Sync {
+    fn emit(&self, level: Level, line: String);
+    fn emit_crash(&self, level: Level, line: &str);
+    fn flush(&self) -> FlushOutcome;
+}
+
 #[derive(Debug)]
 pub enum InstallError {
     AlreadyInstalled,
@@ -108,7 +140,7 @@ impl std::error::Error for InstallError {
 
 pub fn install(
     level: Level,
-    file: Option<PathBuf>,
+    sink: Box<dyn Sink>,
     clock: fn() -> SystemTime,
 ) -> Result<(), InstallError> {
     let _guard = INSTALL_LOCK
@@ -117,7 +149,7 @@ pub fn install(
     if LOGGER.get().is_some() {
         return Err(InstallError::AlreadyInstalled);
     }
-    let logger = Logger::new(level, file, clock)?;
+    let logger = Logger::new(level, sink, clock);
     LOGGER
         .set(logger)
         .map_err(|_| InstallError::AlreadyInstalled)?;
@@ -125,54 +157,55 @@ pub fn install(
     Ok(())
 }
 
+pub fn set_level(level: Level) -> bool {
+    let Some(logger) = LOGGER.get() else {
+        return false;
+    };
+    logger.set_level(level);
+    true
+}
+
 struct Logger {
-    level: Level,
+    level: AtomicU8,
     clock: fn() -> SystemTime,
-    file: Option<file::FileSink>,
+    sink: Box<dyn Sink>,
 }
 
 impl Logger {
-    fn new(
-        level: Level,
-        path: Option<PathBuf>,
-        clock: fn() -> SystemTime,
-    ) -> Result<Self, InstallError> {
-        let file = path.map(file::FileSink::new).transpose()?;
-        Ok(Self { level, clock, file })
+    fn new(level: Level, sink: Box<dyn Sink>, clock: fn() -> SystemTime) -> Self {
+        Self {
+            level: AtomicU8::new(level.code()),
+            clock,
+            sink,
+        }
     }
 
     fn enabled(&self, level: Level) -> bool {
-        level <= self.level
+        Level::from_code(self.level.load(Ordering::Relaxed)).is_some_and(|current| level <= current)
+    }
+
+    fn level(&self) -> Option<Level> {
+        Level::from_code(self.level.load(Ordering::Relaxed))
+    }
+
+    fn set_level(&self, level: Level) {
+        self.level.store(level.code(), Ordering::Relaxed);
     }
 
     fn log(&self, level: Level, target: &str, args: fmt::Arguments<'_>) {
         if self.enabled(level) {
-            self.emit(format::record((self.clock)(), level, target, args));
+            self.sink
+                .emit(level, format::record((self.clock)(), level, target, args));
         }
     }
 
     fn log_forwarded(&self, line: &str) {
-        self.emit(format::forwarded(line));
-    }
-
-    fn emit(&self, line: String) {
-        write_console(&line);
-        if let Some(file) = &self.file {
-            file.send(line);
-        }
+        self.sink.emit(Level::Info, format::forwarded(line));
     }
 
     fn flush(&self) -> FlushOutcome {
-        self.file
-            .as_ref()
-            .map_or(FlushOutcome::NoSink, file::FileSink::flush)
+        self.sink.flush()
     }
-}
-
-fn write_console(line: &str) {
-    let stderr = io::stderr();
-    let mut out = stderr.lock();
-    let _ = out.write_all(line.as_bytes());
 }
 
 static LOGGER: OnceLock<Logger> = OnceLock::new();
@@ -186,7 +219,7 @@ pub fn enabled(level: Level) -> bool {
 
 #[must_use]
 pub fn level() -> Option<Level> {
-    LOGGER.get().map(|logger| logger.level)
+    LOGGER.get().and_then(Logger::level)
 }
 
 #[must_use]
@@ -194,6 +227,7 @@ pub fn dropped_lines() -> u64 {
     DROPPED_LINES.load(Ordering::Relaxed)
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn note_dropped_line() {
     DROPPED_LINES.fetch_add(1, Ordering::Relaxed);
 }
@@ -288,6 +322,39 @@ macro_rules! trace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<String>>>);
+
+    impl Capture {
+        fn lines(&self) -> Vec<String> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl Sink for Capture {
+        fn emit(&self, _level: Level, line: String) {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(line);
+        }
+
+        fn emit_crash(&self, _level: Level, line: &str) {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(line.to_owned());
+        }
+
+        fn flush(&self) -> FlushOutcome {
+            FlushOutcome::Flushed
+        }
+    }
 
     #[test]
     fn levels_parse_and_display() {
@@ -302,44 +369,49 @@ mod tests {
 
     #[test]
     fn threshold_filters_less_severe_records() {
-        let logger = Logger::new(Level::Info, None, SystemTime::now).expect("logger");
+        let logger = Logger::new(Level::Info, Box::new(Capture::default()), SystemTime::now);
         assert!(logger.enabled(Level::Error));
         assert!(logger.enabled(Level::Info));
         assert!(!logger.enabled(Level::Debug));
     }
 
     #[test]
+    fn set_level_changes_the_active_threshold() {
+        let logger = Logger::new(Level::Info, Box::new(Capture::default()), SystemTime::now);
+        logger.set_level(Level::Debug);
+        assert!(logger.enabled(Level::Debug));
+        assert_eq!(logger.level(), Some(Level::Debug));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
     fn unopenable_file_reports_its_path() {
         let path = PathBuf::from("/proc/tinybrowser-cannot-exist/log");
-        let logger = Logger::new(Level::Info, Some(path.clone()), SystemTime::now);
+        let sink = NativeSink::new(Some(path.clone()));
         assert!(matches!(
-            logger,
+            sink,
             Err(InstallError::Open { path: failed, .. }) if failed == path
         ));
     }
 
     #[test]
     fn records_stamp_with_the_injected_clock() {
-        let dir =
-            std::env::temp_dir().join(format!("tinybrowser-log-clock-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let path = dir.join("log");
-        let logger = Logger::new(Level::Info, Some(path.clone()), || SystemTime::UNIX_EPOCH)
-            .expect("logger");
+        let capture = Capture::default();
+        let logger = Logger::new(Level::Info, Box::new(capture.clone()), || {
+            SystemTime::UNIX_EPOCH
+        });
         logger.log(Level::Info, "test", format_args!("stamped"));
-        assert_eq!(logger.flush(), FlushOutcome::Flushed);
-        let contents = std::fs::read_to_string(&path).expect("read");
-        assert!(
-            contents.contains("1970-01-01T00:00:00.000Z INFO test stamped"),
-            "{contents}"
+        assert_eq!(
+            capture.lines(),
+            vec!["1970-01-01T00:00:00.000Z INFO test stamped\n".to_owned()]
         );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn a_fileless_logger_flushes_as_no_sink() {
-        let logger = Logger::new(Level::Info, None, SystemTime::now).expect("logger");
-        assert_eq!(logger.flush(), FlushOutcome::NoSink);
+        let sink = NativeSink::new(None).expect("sink");
+        assert_eq!(sink.flush(), FlushOutcome::NoSink);
     }
 
     #[test]

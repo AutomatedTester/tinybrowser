@@ -74,6 +74,17 @@ pub(crate) trait HostClient: Send + Sync + 'static {
         completion: DialCompletion,
     ) -> DialCancellation;
 
+    #[cfg(target_family = "wasm")]
+    fn dial_blocking(
+        &self,
+        _assignment: RendererAssignmentId,
+        _request: DialRequest,
+        _timeout: Duration,
+    ) -> Result<renderer::DialOutcome, renderer::DialFailure> {
+        Err(renderer::DialFailure::Timeout)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     fn dial_blocking(
         &self,
         assignment: RendererAssignmentId,

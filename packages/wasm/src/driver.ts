@@ -45,6 +45,8 @@ import type {
   Identity,
   InputEvent,
   KeyInput,
+  LogHandler,
+  LogLevel,
   NavigationReason,
   NavigationResponse,
   NavigationResult,
@@ -183,6 +185,7 @@ export interface TinyBrowserOptions {
   loadFonts?: () => Promise<readonly Uint8Array[]>;
   onWake?: (owner: bigint) => void;
   onError?: (error: unknown) => void;
+  onLog?: LogHandler;
   onUserPrompt?: PromptHandler;
   profile?: string;
   identity?: Identity;
@@ -2005,6 +2008,8 @@ export class TinyBrowserService extends Context.Service<
           yield* FiberMap.runtimePromise(directoryReads)<FileSystem.FileSystem>();
         const bridgeErrors = yield* FiberSet.make<void>();
         const runBridgeError = yield* FiberSet.runtime(bridgeErrors)();
+        const logMessages = yield* FiberSet.make<void>();
+        const runLog = yield* FiberSet.runtime(logMessages)();
 
         const bridge = new HostBridge({
           exchange: (request) =>
@@ -2034,6 +2039,29 @@ export class TinyBrowserService extends Context.Service<
         const imports = {
           ...wasiService.imports,
           [HOST_INTERFACE]: {
+            log: (level: LogLevel, message: string): void => {
+              if (options.onLog !== undefined) {
+                options.onLog(level, message);
+                return;
+              }
+              switch (level) {
+                case "error":
+                  runLog(Effect.logError(message));
+                  break;
+                case "warn":
+                  runLog(Effect.logWarning(message));
+                  break;
+                case "info":
+                  runLog(Effect.logInfo(message));
+                  break;
+                case "debug":
+                  runLog(Effect.logDebug(message));
+                  break;
+                case "trace":
+                  runLog(Effect.logTrace(message));
+                  break;
+              }
+            },
             startFetch: bridge.startFetch,
             cancelFetch: bridge.cancelFetch,
             startWebsocket: bridge.startWebsocket,

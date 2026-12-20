@@ -1551,6 +1551,16 @@ impl NetworkHost for NoNetwork {
         rt::Clock::default()
     }
 
+    #[cfg(target_family = "wasm")]
+    fn dial_blocking(
+        &self,
+        _request: DialRequest,
+        _timeout: std::time::Duration,
+    ) -> Result<DialOutcome, DialFailure> {
+        Err(DialFailure::Connect)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     fn dial_blocking(
         &self,
         request: DialRequest,

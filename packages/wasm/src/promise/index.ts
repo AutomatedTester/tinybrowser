@@ -72,7 +72,7 @@ export async function createTinyBrowser(
 }
 
 export type { Instantiate, TinyBrowser, TinyBrowserOptions };
-export type { WebSocketConnect, WebSocketHandshake, WebSocketLike } from "../types.js";
+export type { LogHandler, LogLevel, WebSocketConnect, WebSocketHandshake, WebSocketLike } from "../types.js";
 export { WebSocketFactory, domWebSocket, headerWebSocket } from "../web-socket.js";
 
 export { serveCdp, serveWebDriver } from "./serve.js";
