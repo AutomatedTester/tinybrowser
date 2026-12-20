@@ -611,6 +611,76 @@ export interface RawExtensionAction {
   enabled: boolean;
 }
 
+type RawSnapshotMode = "boot-only" | "live";
+
+type RawInFlightIoPolicy = "refuse" | "cancel-all";
+
+export type RawClockRestorePolicy =
+  | { tag: "real-time" }
+  | { tag: "deterministic"; val: bigint };
+
+export type RawRngRestorePolicy =
+  | { tag: "host-entropy" }
+  | { tag: "deterministic-seed"; val: bigint };
+
+export interface RawPrepareSnapshotOptions {
+  mode: RawSnapshotMode;
+  inFlightIo: RawInFlightIoPolicy;
+  dropRenderCaches: boolean;
+}
+
+export interface RawRestoreSnapshotOptions {
+  expectedFormatVersion: number;
+  expectedBuildFingerprint: bigint;
+  clock: RawClockRestorePolicy;
+  rng: RawRngRestorePolicy;
+  logLevel?: string;
+}
+
+export interface RawSnapshotManifest {
+  formatVersion: number;
+  buildFingerprint: bigint;
+  mode: RawSnapshotMode;
+  memoryBytes: bigint;
+  extensionCount: number;
+  fontFamilyCount: number;
+}
+
+interface RawOpenResourcesCounts {
+  userContexts: number;
+  tabs: number;
+  cdpSessions: number;
+  webdriverSessions: number;
+}
+
+interface RawInFlightIoCounts {
+  fetches: number;
+  websockets: number;
+  fileReads: number;
+  extensionReads: number;
+}
+
+interface RawFormatVersionMismatch {
+  expected: number;
+  actual: number;
+}
+
+interface RawBuildFingerprintMismatch {
+  expected: bigint;
+  actual: bigint;
+}
+
+export type RawSnapshotError =
+  | { tag: "open-resources"; val: RawOpenResourcesCounts }
+  | { tag: "in-flight-io"; val: RawInFlightIoCounts }
+  | { tag: "already-frozen" }
+  | { tag: "not-frozen" }
+  | { tag: "no-snapshot-root" }
+  | { tag: "format-version-mismatch"; val: RawFormatVersionMismatch }
+  | { tag: "build-mismatch"; val: RawBuildFingerprintMismatch }
+  | { tag: "unsupported"; val: string }
+  | { tag: "invalid-option"; val: string };
+
 export interface RawBrowser extends Partial<Disposable> {
   createUserContext(options: RawUserContextOptions): RawUserContext;
   createCdpSession(targetTab?: bigint): RawCdpSession;
@@ -636,6 +706,8 @@ export interface RawBrowser extends Partial<Disposable> {
   cdpJsonVersion(wsHost: string): string;
   cdpJsonList(wsHost: string): string;
   cdpJsonProtocol(): string;
+  prepareSnapshot?(options: RawPrepareSnapshotOptions): RawSnapshotManifest;
+  unfreezeSnapshot?(): void;
 }
 
 export interface RawBrowserConstructor {
@@ -707,6 +779,7 @@ export type WebDriverCoreOutbound =
 
 export interface RawEngine {
   Browser: RawBrowserConstructor;
+  restoreSnapshot?(options: RawRestoreSnapshotOptions): RawBrowser;
 }
 
 export interface EngineExports {

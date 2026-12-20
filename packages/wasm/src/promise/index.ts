@@ -1,11 +1,16 @@
 import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
+import type * as FileSystem from "effect/FileSystem";
 import type * as HttpClient from "effect/http/HttpClient";
 
-import type { Instantiate } from "../instantiate.js";
+import type { Instantiate, InstantiateCore } from "../instantiate.js";
 
 import { TinyBrowserService } from "../driver.js";
-import type { TinyBrowser, TinyBrowserOptions } from "../driver.js";
+import type {
+  RestoreTinyBrowserOptions,
+  TinyBrowser,
+  TinyBrowserOptions,
+} from "../driver.js";
 import { fetchHttpClientLayer, Network } from "../network.js";
 import type { FetchLike } from "../network.js";
 import type { WebSocketConnect } from "../types.js";
@@ -14,19 +19,41 @@ import { WasmModule } from "../wasm-module.js";
 import { Wasi } from "../wasi.js";
 import type { WasiSinks } from "../wasi.js";
 import { WebSocketFactory } from "../web-socket.js";
+import { SnapshotError } from "../snapshot.js";
+import type {
+  BrowserSnapshot,
+  ClockRestorePolicy,
+  InFlightIoCounts,
+  InFlightIoPolicy,
+  OpenResourcesCounts,
+  PrepareSnapshotOptions,
+  RestoreSnapshotOptions,
+  RngRestorePolicy,
+  SnapshotErrorReason,
+  SnapshotManifest,
+  SnapshotMode,
+} from "../snapshot.js";
 
 export type ModuleSource =
   | { readonly bytes: Readonly<Record<string, Uint8Array>> }
   | { readonly url: string | URL }
   | { readonly modules: Readonly<Record<string, WebAssembly.Module>> };
 
-export interface TinyBrowserPromiseOptions extends TinyBrowserOptions {
+export interface TinyBrowserPromiseHostOptions {
   readonly module: ModuleSource;
-  readonly wasi?: WasiSinks;
+  readonly wasi?: WasiSinks | undefined;
   readonly fetch: FetchLike;
   readonly webSocket: WebSocketConnect;
   readonly files: Readonly<Record<string, Uint8Array>>;
 }
+
+export interface TinyBrowserPromiseOptions
+  extends TinyBrowserOptions,
+    TinyBrowserPromiseHostOptions {}
+
+export interface RestoreTinyBrowserPromiseOptions
+  extends RestoreTinyBrowserOptions,
+    TinyBrowserPromiseHostOptions {}
 
 export interface TinyBrowserPromise extends TinyBrowser {
   close(): Promise<void>;
@@ -41,17 +68,21 @@ function moduleLayer(
   return WasmModule.layerModules(module.modules);
 }
 
-export async function createTinyBrowser(
-  options: TinyBrowserPromiseOptions,
+async function runBrowserLayer<E>(
+  browserLayer: Layer.Layer<
+    TinyBrowserService,
+    E,
+    WasmModule | Network | Wasi | WebSocketFactory | FileSystem.FileSystem
+  >,
+  host: TinyBrowserPromiseHostOptions,
 ): Promise<TinyBrowserPromise> {
-  const { module, wasi, fetch, webSocket, files, ...engine } = options;
-  const layer = TinyBrowserService.layer(engine).pipe(
-    Layer.provide(moduleLayer(module)),
+  const layer = browserLayer.pipe(
+    Layer.provide(moduleLayer(host.module)),
     Layer.provide(Network.layer()),
-    Layer.provide(WebSocketFactory.layer(webSocket)),
-    Layer.provide(MemoryFileSystem.layer(files)),
-    Layer.provide(Wasi.layer(wasi ?? {})),
-    Layer.provide(fetchHttpClientLayer(fetch)),
+    Layer.provide(WebSocketFactory.layer(host.webSocket)),
+    Layer.provide(MemoryFileSystem.layer(host.files)),
+    Layer.provide(Wasi.layer(host.wasi ?? {})),
+    Layer.provide(fetchHttpClientLayer(host.fetch)),
   );
   const runtime = ManagedRuntime.make(layer);
   const close = (): Promise<void> => runtime.dispose();
@@ -71,8 +102,61 @@ export async function createTinyBrowser(
   }
 }
 
-export type { Instantiate, TinyBrowser, TinyBrowserOptions };
-export type { LogHandler, LogLevel, WebSocketConnect, WebSocketHandshake, WebSocketLike } from "../types.js";
+export async function createTinyBrowser(
+  options: TinyBrowserPromiseOptions,
+): Promise<TinyBrowserPromise> {
+  const { module, wasi, fetch, webSocket, files, ...engine } = options;
+  return runBrowserLayer(TinyBrowserService.layer(engine), {
+    module,
+    wasi,
+    fetch,
+    webSocket,
+    files,
+  });
+}
+
+export async function restoreTinyBrowser(
+  options: RestoreTinyBrowserPromiseOptions,
+): Promise<TinyBrowserPromise> {
+  const { module, wasi, fetch, webSocket, files, ...restoreOptions } = options;
+  return runBrowserLayer(
+    TinyBrowserService.layerFromSnapshot(restoreOptions),
+    {
+      module,
+      wasi,
+      fetch,
+      webSocket,
+      files,
+    },
+  );
+}
+
+export { SnapshotError };
+export type {
+  BrowserSnapshot,
+  ClockRestorePolicy,
+  InFlightIoCounts,
+  InFlightIoPolicy,
+  Instantiate,
+  InstantiateCore,
+  OpenResourcesCounts,
+  PrepareSnapshotOptions,
+  RestoreSnapshotOptions,
+  RestoreTinyBrowserOptions,
+  RngRestorePolicy,
+  SnapshotErrorReason,
+  SnapshotManifest,
+  SnapshotMode,
+  TinyBrowser,
+  TinyBrowserOptions,
+};
+export type {
+  LogHandler,
+  LogLevel,
+  WebSocketConnect,
+  WebSocketHandshake,
+  WebSocketLike,
+} from "../types.js";
 export { WebSocketFactory, domWebSocket, headerWebSocket } from "../web-socket.js";
 
 export { serveCdp, serveWebDriver } from "./serve.js";

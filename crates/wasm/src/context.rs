@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use browser::{
@@ -14,6 +15,7 @@ use crate::bindings::exports::tinybrowser::browser::engine::{
 };
 use crate::browser_resource::extension_id;
 use crate::runtime;
+use crate::snapshot::{OpenResources, ResourceGuard};
 use crate::tab::Tab;
 
 pub(crate) struct UserContext {
@@ -23,6 +25,8 @@ pub(crate) struct UserContext {
     known_tabs: RefCell<HashSet<u64>>,
     pending_opened: RefCell<Vec<(TabId, Option<TabId>, TabHandle)>>,
     pending_closed: RefCell<Vec<u64>>,
+    open_resources: Arc<OpenResources>,
+    _guard: ResourceGuard,
 }
 
 impl UserContext {
@@ -30,6 +34,7 @@ impl UserContext {
         browser: BrowserHandle,
         identity: Option<net::ValidIdentity>,
         time_zone: Option<String>,
+        open_resources: Arc<OpenResources>,
     ) -> Result<Self, String> {
         let options = UserContextOptions {
             identity,
@@ -46,6 +51,8 @@ impl UserContext {
             known_tabs: RefCell::new(HashSet::new()),
             pending_opened: RefCell::new(Vec::new()),
             pending_closed: RefCell::new(Vec::new()),
+            _guard: open_resources.track_user_context(),
+            open_resources,
         })
     }
 
@@ -100,7 +107,11 @@ impl GuestUserContext for UserContext {
         let handle = handle.map_err(|error| error.to_string())?;
         self.known_tabs.borrow_mut().insert(handle.id().get());
         // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-top-level-traversable — the tab keeps its initial about:blank document until the first navigation replaces it.
-        let tab = Tab::new(handle, self.browser.clone());
+        let tab = Tab::new(
+            handle,
+            self.browser.clone(),
+            self.open_resources.track_tab(),
+        );
         Ok(ExportTab::new(tab))
     }
 
@@ -255,7 +266,11 @@ impl GuestUserContext for UserContext {
         Ok(match result.map_err(|error| error.to_string())? {
             browser::ExtensionActionResult::Popup(popup) => {
                 self.known_tabs.borrow_mut().insert(popup.id().get());
-                Some(ExportTab::new(Tab::new(popup, self.browser.clone())))
+                Some(ExportTab::new(Tab::new(
+                    popup,
+                    self.browser.clone(),
+                    self.open_resources.track_tab(),
+                )))
             }
             browser::ExtensionActionResult::Clicked(_) => None,
         })
@@ -269,7 +284,11 @@ impl GuestUserContext for UserContext {
             .map(|(tab, opener, handle)| OpenedTab {
                 id: tab.get(),
                 opener: opener.map(TabId::get),
-                tab: ExportTab::new(Tab::new(handle, self.browser.clone())),
+                tab: ExportTab::new(Tab::new(
+                    handle,
+                    self.browser.clone(),
+                    self.open_resources.track_tab(),
+                )),
             })
             .collect()
     }

@@ -25,6 +25,21 @@ import { Network } from "./network.js";
 import { readExtensionDirectory, readFiles } from "./file-reads.js";
 import { WasmModule } from "./wasm-module.js";
 import { Wasi } from "./wasi.js";
+import {
+  makeSnapshotError,
+  manifestFromWit,
+  prepareOptionsToWit,
+  restoreOptionsToWit,
+  snapshotErrorFromRaw,
+  validateSnapshotMemory,
+  writeSnapshotMemory,
+} from "./snapshot.js";
+import type {
+  BrowserSnapshot,
+  PrepareSnapshotOptions,
+  SnapshotError,
+  RestoreSnapshotOptions,
+} from "./snapshot.js";
 import { stepLoop } from "./step-loop.js";
 import type {
   AxNode,
@@ -86,7 +101,7 @@ import type {
 import { WebDriverAdapter, WebDriverCore } from "./webdriver.js";
 import { HostBridge } from "./host-bridge.js";
 import { WebSocketFactory } from "./web-socket.js";
-import type { Instantiate } from "./instantiate.js";
+import type { Instantiate, InstantiateCore } from "./instantiate.js";
 
 export const HOST_INTERFACE = "tinybrowser:browser/host";
 
@@ -198,6 +213,17 @@ export interface TinyBrowserOptions {
   serviceWorkerIdleTimeoutMs?: number;
   extensionTestApi?: boolean;
   allowUserScripts?: boolean;
+}
+
+export interface RestoreTinyBrowserOptions {
+  readonly instantiate: Instantiate;
+  readonly snapshot: BrowserSnapshot;
+  readonly restore: RestoreSnapshotOptions;
+  readonly loadFonts?: () => Promise<readonly Uint8Array[]>;
+  readonly onWake?: (owner: bigint) => void;
+  readonly onError?: (error: unknown) => void;
+  readonly onLog?: LogHandler;
+  readonly onUserPrompt?: PromptHandler;
 }
 
 type EngineOptions = Omit<TinyBrowserOptions, "instantiate">;
@@ -725,6 +751,9 @@ export interface TinyBrowser {
   uninstallExtension(extension: BrowserExtension | string): void;
   getExtensions(): BrowserExtension[];
   createWebDriverAdapter(wsBaseUrl?: string): WebDriverAdapter;
+  prepareSnapshot(options: PrepareSnapshotOptions): BrowserSnapshot;
+  unfreezeSnapshot(): void;
+  isFrozen(): boolean;
   isDisposed(): boolean;
   dispose(): void;
   readonly [Symbol.dispose]: () => void;
@@ -743,10 +772,12 @@ class EngineHost implements TinyBrowser {
   readonly #adapters = new Set<{ dispose(): void }>();
   readonly #loadFonts: (() => Promise<readonly Uint8Array[]>) | undefined;
   readonly #retain: () => () => void;
+  readonly #memory: WebAssembly.Memory | undefined;
   #fontsLoading: Promise<void> | undefined;
   #fontsLoaded = false;
   #fontFamilyCount = 0;
   #protocol: EngineProtocol | undefined;
+  #frozen = false;
   #disposed = false;
 
   constructor(
@@ -758,6 +789,8 @@ class EngineHost implements TinyBrowser {
     wake: WakeBus,
     options: EngineOptions,
     retain: () => () => void,
+    memory?: WebAssembly.Memory,
+    initialFontFamilyCount = 0,
   ) {
     this.#root = root;
     this.raw = raw;
@@ -766,6 +799,8 @@ class EngineHost implements TinyBrowser {
     this.#router = router;
     this.#wake = wake;
     this.#retain = retain;
+    this.#memory = memory;
+    this.#fontFamilyCount = initialFontFamilyCount;
     this.#loadFonts = options.loadFonts;
     for (const font of options.fonts ?? []) {
       this.#fontFamilyCount += this.raw.registerFont(font);
@@ -920,6 +955,60 @@ class EngineHost implements TinyBrowser {
     return adapter;
   }
 
+  prepareSnapshot(options: PrepareSnapshotOptions): BrowserSnapshot {
+    if (this.#disposed) throw new BrowserDisposedError("TinyBrowser");
+    if (this.#frozen) {
+      throw makeSnapshotError({ _tag: "AlreadyFrozen" });
+    }
+    if (this.#memory === undefined) {
+      throw makeSnapshotError({
+        _tag: "MemoryUnavailable",
+        detail: "no linear memory was captured during instantiation",
+      });
+    }
+    if (this.raw.prepareSnapshot === undefined) {
+      throw makeSnapshotError({
+        _tag: "Unsupported",
+        detail: "engine does not implement prepareSnapshot",
+      });
+    }
+    let rawManifest;
+    try {
+      rawManifest = this.raw.prepareSnapshot(prepareOptionsToWit(options));
+    } catch (error) {
+      throw snapshotErrorFromRaw(error);
+    }
+    const memory = new Uint8Array(this.#memory.buffer.slice(0));
+    this.#frozen = true;
+    return {
+      manifest: manifestFromWit(rawManifest),
+      memory,
+    };
+  }
+
+  unfreezeSnapshot(): void {
+    if (this.#disposed) throw new BrowserDisposedError("TinyBrowser");
+    if (!this.#frozen) {
+      throw makeSnapshotError({ _tag: "NotFrozen" });
+    }
+    if (this.raw.unfreezeSnapshot === undefined) {
+      throw makeSnapshotError({
+        _tag: "Unsupported",
+        detail: "engine does not implement unfreezeSnapshot",
+      });
+    }
+    try {
+      this.raw.unfreezeSnapshot();
+    } catch (error) {
+      throw snapshotErrorFromRaw(error);
+    }
+    this.#frozen = false;
+  }
+
+  isFrozen(): boolean {
+    return this.#frozen;
+  }
+
   isDisposed(): boolean {
     return this.#disposed;
   }
@@ -956,6 +1045,7 @@ class EngineHost implements TinyBrowser {
 
   #assertLive(): void {
     if (this.#disposed) throw new BrowserDisposedError("TinyBrowser");
+    if (this.#frozen) throw makeSnapshotError({ _tag: "BrowserFrozen" });
   }
 
   #protocolSurface(): EngineProtocol {
@@ -1941,6 +2031,212 @@ export class BrowserExtension {
   }
 }
 
+interface HostWiringOptions {
+  readonly instantiate: Instantiate;
+  readonly fonts?: readonly Uint8Array[];
+  readonly loadFonts?: () => Promise<readonly Uint8Array[]>;
+  readonly onWake?: (owner: bigint) => void;
+  readonly onError?: (error: unknown) => void;
+  readonly onLog?: LogHandler;
+  readonly onUserPrompt?: PromptHandler;
+}
+
+function makeHostLayer<P, E>(
+  options: HostWiringOptions,
+  prepare: () => Effect.Effect<P, E>,
+  createBrowser: (
+    prepared: P,
+    root: EngineExports,
+    memory: WebAssembly.Memory | undefined,
+  ) => Effect.Effect<{ readonly raw: RawBrowser; readonly initialFontFamilyCount: number }, E>,
+): Layer.Layer<
+  TinyBrowserService,
+  TinyBrowserError | E,
+  WasmModule | Network | Wasi | WebSocketFactory | FileSystem.FileSystem
+> {
+  return Layer.effect(
+    TinyBrowserService,
+    Effect.gen(function* () {
+      const prepared = yield* prepare();
+      const moduleService = yield* WasmModule;
+      const networkService = yield* Network;
+      const webSocket = yield* WebSocketFactory;
+      const wasiService = yield* Wasi;
+      yield* FileSystem.FileSystem;
+      const moduleContext = yield* Effect.context<WasmModule>();
+
+      const loadModule = (name: string): Promise<WebAssembly.Module> =>
+        Effect.runPromiseWith(moduleContext)(moduleService.load(name));
+
+      const wakeups = new OwnerWakeups();
+      const wake = new WakeBus();
+      const loopWake = yield* Queue.unbounded<void>();
+      const active = { count: 0 };
+      let engine: RawBrowser | undefined;
+      let lastDeadline: bigint | null = null;
+
+      yield* Effect.forkScoped(
+        stepLoop({
+          source: {
+            step: () => {
+              lastDeadline = engine?.step() ?? null;
+              return lastDeadline;
+            },
+            nextDeadline: () => {
+              if (engine === undefined) return null;
+              const next = engine.nextDeadline?.();
+              return next === undefined ? lastDeadline : (next ?? null);
+            },
+          },
+          wake: loopWake,
+          active: Effect.sync(() => active.count > 0),
+          ready: () => wake.emit(),
+        }),
+      );
+
+      const fetches = yield* FiberMap.make<bigint, FetchOutcome>();
+      const runFetch = yield* FiberMap.runtimePromise(fetches)<Network>();
+      const fileReads = yield* FiberMap.make<bigint, FileReadOutcome>();
+      const runFileRead =
+        yield* FiberMap.runtimePromise(fileReads)<FileSystem.FileSystem>();
+      const directoryReads = yield* FiberMap.make<bigint, ExtensionReadOutcome>();
+      const runDirectoryRead =
+        yield* FiberMap.runtimePromise(directoryReads)<FileSystem.FileSystem>();
+      const bridgeErrors = yield* FiberSet.make<void>();
+      const runBridgeError = yield* FiberSet.runtime(bridgeErrors)();
+      const logMessages = yield* FiberSet.make<void>();
+      const runLog = yield* FiberSet.runtime(logMessages)();
+
+      const bridge = new HostBridge({
+        exchange: (request) =>
+          runFetch(request.id, networkService.exchange(request)),
+        cancelExchange: (requestId) => {
+          const fiber = FiberMap.getUnsafe(fetches, requestId);
+          if (Option.isSome(fiber)) fiber.value.interruptUnsafe();
+        },
+        webSocket,
+        readFiles: (id, paths) => runFileRead(id, readFiles(paths)),
+        readExtension: (id, path) =>
+          runDirectoryRead(id, readExtensionDirectory(path)),
+        onLoopWake: () => {
+          Queue.offerUnsafe(loopWake, undefined);
+        },
+        onWake: (owner) => {
+          wakeups.wake(owner);
+          options.onWake?.(owner);
+        },
+        onError:
+          options.onError ??
+          ((error) => {
+            runBridgeError(Effect.logError(error));
+          }),
+      });
+      const router = new PromptRouter(options.onUserPrompt);
+      const imports = {
+        ...wasiService.imports,
+        [HOST_INTERFACE]: {
+          log: (level: LogLevel, message: string): void => {
+            if (options.onLog !== undefined) {
+              options.onLog(level, message);
+              return;
+            }
+            switch (level) {
+              case "error":
+                runLog(Effect.logError(message));
+                break;
+              case "warn":
+                runLog(Effect.logWarning(message));
+                break;
+              case "info":
+                runLog(Effect.logInfo(message));
+                break;
+              case "debug":
+                runLog(Effect.logDebug(message));
+                break;
+              case "trace":
+                runLog(Effect.logTrace(message));
+                break;
+            }
+          },
+          startFetch: bridge.startFetch,
+          cancelFetch: bridge.cancelFetch,
+          startWebsocket: bridge.startWebsocket,
+          sendWebsocket: bridge.sendWebsocket,
+          closeWebsocket: bridge.closeWebsocket,
+          readFiles: bridge.readFiles,
+          readExtensionDirectory: bridge.readExtensionDirectory,
+          userPrompt: (
+            frame: bigint,
+            kind: PromptKind,
+            message: string,
+            defaultValue: string | undefined,
+          ): PromptOutcome =>
+            router.handle(frame, kind, message, defaultValue),
+        },
+      };
+
+      let capturedMemory: WebAssembly.Memory | undefined;
+      const captureCore: InstantiateCore = async (core, coreImports) => {
+        const instance =
+          coreImports === undefined
+            ? await WebAssembly.instantiate(core)
+            : await WebAssembly.instantiate(core, coreImports);
+        const exported = instance.exports.memory;
+        if (exported instanceof WebAssembly.Memory) {
+          if (capturedMemory !== undefined) {
+            throw new Error("expected a single exported linear memory");
+          }
+          capturedMemory = exported;
+        }
+        return instance;
+      };
+
+      const root = yield* Effect.tryPromise({
+        try: () =>
+          Promise.resolve(options.instantiate(loadModule, imports, captureCore)),
+        catch: (cause) =>
+          new TinyBrowserError({
+            message: `failed to instantiate the engine: ${String(cause)}`,
+          }),
+      });
+
+      const { raw, initialFontFamilyCount } = yield* createBrowser(
+        prepared,
+        root,
+        capturedMemory,
+      );
+      engine = raw;
+      bridge.bind(raw);
+
+      const retain = (): (() => void) => {
+        active.count += 1;
+        Queue.offerUnsafe(loopWake, undefined);
+        let released = false;
+        return () => {
+          if (released) return;
+          released = true;
+          active.count = Math.max(0, active.count - 1);
+        };
+      };
+
+      const host = new EngineHost(
+        root,
+        raw,
+        bridge,
+        wakeups,
+        router,
+        wake,
+        options,
+        retain,
+        capturedMemory,
+        initialFontFamilyCount,
+      );
+      yield* Effect.addFinalizer(() => Effect.sync(() => host.dispose()));
+      return host;
+    }),
+  );
+}
+
 export class TinyBrowserService extends Context.Service<
   TinyBrowserService,
   TinyBrowser
@@ -1952,167 +2248,103 @@ export class TinyBrowserService extends Context.Service<
     TinyBrowserError,
     WasmModule | Network | Wasi | WebSocketFactory | FileSystem.FileSystem
   > {
-    return Layer.effect(
-      TinyBrowserService,
-      Effect.gen(function* () {
-        const rawOptions = yield* Effect.try({
+    return makeHostLayer(
+      options,
+      () =>
+        Effect.try({
           try: () => browserOptionsFrom(options),
-          catch: (cause) =>
-            new TinyBrowserError({ message: String(cause) }),
-        });
-        const moduleService = yield* WasmModule;
-        const networkService = yield* Network;
-        const webSocket = yield* WebSocketFactory;
-        const wasiService = yield* Wasi;
-        const fileSystem = yield* FileSystem.FileSystem;
-        const moduleContext = yield* Effect.context<WasmModule>();
-
-        const loadModule = (
-          name: string,
-        ): Promise<WebAssembly.Module> =>
-          Effect.runPromiseWith(moduleContext)(moduleService.load(name));
-
-        const wakeups = new OwnerWakeups();
-        const wake = new WakeBus();
-        const loopWake = yield* Queue.unbounded<void>();
-        const active = { count: 0 };
-        let engine: RawBrowser | undefined;
-        let lastDeadline: bigint | null = null;
-
-        yield* Effect.forkScoped(
-          stepLoop({
-            source: {
-              step: () => {
-                lastDeadline = engine?.step() ?? null;
-                return lastDeadline;
-              },
-              nextDeadline: () => {
-                if (engine === undefined) return null;
-                const next = engine.nextDeadline?.();
-                return next === undefined ? lastDeadline : (next ?? null);
-              },
-            },
-            wake: loopWake,
-            active: Effect.sync(() => active.count > 0),
-            ready: () => wake.emit(),
+          catch: (cause) => new TinyBrowserError({ message: String(cause) }),
+        }),
+      (rawOptions, root) =>
+        Effect.try({
+          try: () => ({
+            raw: new root.engine.Browser(rawOptions),
+            initialFontFamilyCount: 0,
           }),
+          catch: (cause) => new TinyBrowserError({ message: String(cause) }),
+        }),
+    );
+  }
+
+  static layerFromSnapshot(
+    options: RestoreTinyBrowserOptions,
+  ): Layer.Layer<
+    TinyBrowserService,
+    TinyBrowserError | SnapshotError,
+    WasmModule | Network | Wasi | WebSocketFactory | FileSystem.FileSystem
+  > {
+    return makeHostLayer(
+      options,
+      () => {
+        const memoryValidation = validateSnapshotMemory(options.snapshot);
+        if (memoryValidation !== undefined) {
+          return Effect.fail(memoryValidation);
+        }
+        return Effect.succeed(
+          restoreOptionsToWit(options.snapshot.manifest, options.restore),
         );
-
-        const fetches = yield* FiberMap.make<bigint, FetchOutcome>();
-        const runFetch = yield* FiberMap.runtimePromise(fetches)<Network>();
-        const fileReads = yield* FiberMap.make<bigint, FileReadOutcome>();
-        const runFileRead =
-          yield* FiberMap.runtimePromise(fileReads)<FileSystem.FileSystem>();
-        const directoryReads = yield* FiberMap.make<bigint, ExtensionReadOutcome>();
-        const runDirectoryRead =
-          yield* FiberMap.runtimePromise(directoryReads)<FileSystem.FileSystem>();
-        const bridgeErrors = yield* FiberSet.make<void>();
-        const runBridgeError = yield* FiberSet.runtime(bridgeErrors)();
-        const logMessages = yield* FiberSet.make<void>();
-        const runLog = yield* FiberSet.runtime(logMessages)();
-
-        const bridge = new HostBridge({
-          exchange: (request) =>
-            runFetch(request.id, networkService.exchange(request)),
-          cancelExchange: (requestId) => {
-            const fiber = FiberMap.getUnsafe(fetches, requestId);
-            if (Option.isSome(fiber)) fiber.value.interruptUnsafe();
-          },
-          webSocket,
-          readFiles: (id, paths) => runFileRead(id, readFiles(paths)),
-          readExtension: (id, path) =>
-            runDirectoryRead(id, readExtensionDirectory(path)),
-          onLoopWake: () => {
-            Queue.offerUnsafe(loopWake, undefined);
-          },
-          onWake: (owner) => {
-            wakeups.wake(owner);
-            options.onWake?.(owner);
-          },
-          onError:
-            options.onError ??
-            ((error) => {
-              runBridgeError(Effect.logError(error));
-            }),
-        });
-        const router = new PromptRouter(options.onUserPrompt);
-        const imports = {
-          ...wasiService.imports,
-          [HOST_INTERFACE]: {
-            log: (level: LogLevel, message: string): void => {
-              if (options.onLog !== undefined) {
-                options.onLog(level, message);
-                return;
+      },
+      (rawRestore, root, memory) =>
+        Effect.gen(function* () {
+          if (memory === undefined) {
+            return yield* makeSnapshotError({
+              _tag: "MemoryUnavailable",
+              detail: "no linear memory was captured during instantiation",
+            });
+          }
+          if (root.engine.restoreSnapshot === undefined) {
+            return yield* makeSnapshotError({
+              _tag: "Unsupported",
+              detail: "engine does not implement restoreSnapshot",
+            });
+          }
+          const writeError = writeSnapshotMemory(
+            memory,
+            options.snapshot.memory,
+          );
+          if (writeError !== undefined) {
+            return yield* writeError;
+          }
+          const raw = yield* Effect.try({
+            try: () => {
+              if (root.engine.restoreSnapshot === undefined) {
+                throw makeSnapshotError({
+                  _tag: "Unsupported",
+                  detail: "engine does not implement restoreSnapshot",
+                });
               }
-              switch (level) {
-                case "error":
-                  runLog(Effect.logError(message));
-                  break;
-                case "warn":
-                  runLog(Effect.logWarning(message));
-                  break;
-                case "info":
-                  runLog(Effect.logInfo(message));
-                  break;
-                case "debug":
-                  runLog(Effect.logDebug(message));
-                  break;
-                case "trace":
-                  runLog(Effect.logTrace(message));
-                  break;
-              }
+              return root.engine.restoreSnapshot(rawRestore);
             },
-            startFetch: bridge.startFetch,
-            cancelFetch: bridge.cancelFetch,
-            startWebsocket: bridge.startWebsocket,
-            sendWebsocket: bridge.sendWebsocket,
-            closeWebsocket: bridge.closeWebsocket,
-            readFiles: bridge.readFiles,
-            readExtensionDirectory: bridge.readExtensionDirectory,
-            userPrompt: (
-              frame: bigint,
-              kind: PromptKind,
-              message: string,
-              defaultValue: string | undefined,
-            ): PromptOutcome =>
-              router.handle(frame, kind, message, defaultValue),
-          },
-        };
-
-        const root = yield* Effect.tryPromise({
-          try: () => Promise.resolve(options.instantiate(loadModule, imports)),
-          catch: (cause) =>
-            new TinyBrowserError({
-              message: `failed to instantiate the engine: ${String(cause)}`,
-            }),
-        });
-        const raw = new root.engine.Browser(rawOptions);
-        engine = raw;
-        bridge.bind(raw);
-
-        const retain = (): (() => void) => {
-          active.count += 1;
-          Queue.offerUnsafe(loopWake, undefined);
-          let released = false;
-          return () => {
-            if (released) return;
-            released = true;
-            active.count = Math.max(0, active.count - 1);
+            catch: snapshotErrorFromRaw,
+          });
+          return {
+            raw,
+            initialFontFamilyCount: options.snapshot.manifest.fontFamilyCount,
           };
-        };
+        }),
+    );
+  }
 
-        const host = new EngineHost(
-          root,
-          raw,
-          bridge,
-          wakeups,
-          router,
-          wake,
-          options,
-          retain,
-        );
-        yield* Effect.addFinalizer(() => Effect.sync(() => host.dispose()));
-        return host;
+  static prepareSnapshot(
+    options: PrepareSnapshotOptions,
+  ): Effect.Effect<BrowserSnapshot, SnapshotError, TinyBrowserService> {
+    return Effect.flatMap(TinyBrowserService, (browser) =>
+      Effect.try({
+        try: () => browser.prepareSnapshot(options),
+        catch: snapshotErrorFromRaw,
+      }),
+    );
+  }
+
+  static unfreezeSnapshot(): Effect.Effect<
+    void,
+    SnapshotError,
+    TinyBrowserService
+  > {
+    return Effect.flatMap(TinyBrowserService, (browser) =>
+      Effect.try({
+        try: () => browser.unfreezeSnapshot(),
+        catch: snapshotErrorFromRaw,
       }),
     );
   }

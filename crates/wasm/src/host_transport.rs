@@ -61,6 +61,14 @@ impl HostTransport {
         !lock(&self.exchanges).is_empty()
     }
 
+    pub(crate) fn pending_fetch_count(&self) -> u32 {
+        u32::try_from(lock(&self.exchanges).len()).unwrap_or(u32::MAX)
+    }
+
+    pub(crate) fn open_websocket_count(&self) -> u32 {
+        u32::try_from(lock(&self.sockets).len()).unwrap_or(u32::MAX)
+    }
+
     // https://websockets.spec.whatwg.org/#websocket-opening-handshake
     pub(crate) fn complete_websocket(
         &self,

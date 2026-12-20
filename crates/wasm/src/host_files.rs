@@ -66,6 +66,14 @@ impl HostFiles {
         true
     }
 
+    pub(crate) fn pending_file_read_count(&self) -> u32 {
+        u32::try_from(lock(&self.inner.files).len()).unwrap_or(u32::MAX)
+    }
+
+    pub(crate) fn pending_extension_read_count(&self) -> u32 {
+        u32::try_from(lock(&self.inner.extensions).len()).unwrap_or(u32::MAX)
+    }
+
     async fn read(self, paths: Vec<String>) -> Result<Vec<(String, Vec<u8>)>, FileReadError> {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let exchange = Arc::new(Exchange::new());

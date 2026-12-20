@@ -18,6 +18,7 @@ use crate::bindings::exports::tinybrowser::browser::engine::{
 use crate::bindings::tinybrowser::browser::types::IdentitySpec as WireIdentitySpec;
 use crate::input;
 use crate::runtime;
+use crate::snapshot::ResourceGuard;
 
 pub(crate) struct Tab {
     browser: BrowserHandle,
@@ -26,10 +27,11 @@ pub(crate) struct Tab {
     events: RefCell<Option<tokio::sync::mpsc::Receiver<TabEvent>>>,
     pending_events: RefCell<Vec<FrameEvent>>,
     last_response: RefCell<Option<NavigationResponse>>,
+    _guard: ResourceGuard,
 }
 
 impl Tab {
-    pub(crate) fn new(tab: TabHandle, browser: BrowserHandle) -> Self {
+    pub(crate) fn new(tab: TabHandle, browser: BrowserHandle, guard: ResourceGuard) -> Self {
         let automation = browser.open_automation_session();
         let events = tab.subscribe().ok();
         Self {
@@ -39,6 +41,7 @@ impl Tab {
             events: RefCell::new(events),
             pending_events: RefCell::new(Vec::new()),
             last_response: RefCell::new(None),
+            _guard: guard,
         }
     }
 

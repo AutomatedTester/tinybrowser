@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use browser::PromptHandler;
@@ -15,8 +15,9 @@ use crate::bindings::exports::tinybrowser::browser::engine::{
     BrowserOptions as WireBrowserOptions, CdpSession as ExportCdpSession, ExtensionAction,
     ExtensionGrant, ExtensionInstallError as WireExtensionInstallError, ExtensionSource,
     FetchError, FetchResponse, GuestBrowser, InstallLifetime as WireInstallLifetime,
-    InstalledExtension, UserContext as ExportUserContext,
-    UserContextOptions as WireUserContextOptions, WebdriverCore as ExportWebdriverCore,
+    InstalledExtension, PrepareSnapshotOptions, SnapshotError, SnapshotManifest,
+    UserContext as ExportUserContext, UserContextOptions as WireUserContextOptions,
+    WebdriverCore as ExportWebdriverCore,
 };
 use crate::bindings::tinybrowser::browser::types::IdentitySpec as WireIdentitySpec;
 use crate::bindings::tinybrowser::browser::types::{
@@ -24,23 +25,42 @@ use crate::bindings::tinybrowser::browser::types::{
     FileReadError as WireFileReadError, WebsocketMessage, WebsocketOpen,
 };
 use crate::context::UserContext;
+use crate::exchange::lock;
 use crate::host_files::HostFiles;
 use crate::host_transport::HostTransport;
 use crate::protocol::{CdpSession, WebdriverCore};
 use crate::runtime;
+use crate::snapshot::{self, LiveBrowser, OpenResources};
 
 const SURFACE: &str = "wasm";
+const FROZEN_ERROR: &str = "browser is frozen for snapshot";
 
 pub(crate) struct BrowserResource {
-    browser: Option<Browser>,
-    handle: BrowserHandle,
-    transport: Arc<HostTransport>,
-    files: HostFiles,
+    state: Mutex<Option<LiveBrowser>>,
 }
 
 impl BrowserResource {
-    fn browser(&self) -> BrowserHandle {
-        self.handle.clone()
+    pub(crate) fn from_live(live: LiveBrowser) -> Self {
+        Self {
+            state: Mutex::new(Some(live)),
+        }
+    }
+
+    fn live_handle(&self) -> Result<BrowserHandle, String> {
+        lock(&self.state)
+            .as_ref()
+            .map(|live| live.handle.clone())
+            .ok_or_else(|| FROZEN_ERROR.to_owned())
+    }
+
+    fn live_transport(&self) -> Option<Arc<HostTransport>> {
+        lock(&self.state)
+            .as_ref()
+            .map(|live| Arc::clone(&live.transport))
+    }
+
+    fn live_files(&self) -> Option<HostFiles> {
+        lock(&self.state).as_ref().map(|live| live.files.clone())
     }
 }
 
@@ -254,31 +274,42 @@ impl GuestBrowser for BrowserResource {
             .map_err(|_| "the renderer did not settle without host input".to_owned())?
             .map_err(|error| error.to_string())?;
         let handle = browser.handle().clone();
-        Ok(Self {
-            browser: Some(browser),
+        Ok(Self::from_live(LiveBrowser {
+            browser,
             handle,
             transport,
             files: HostFiles::new(),
-        })
+            open_resources: Arc::new(OpenResources::new()),
+            font_family_count: 0,
+        }))
     }
 
     fn create_user_context(
         &self,
         options: WireUserContextOptions,
     ) -> Result<ExportUserContext, String> {
-        let browser = self.browser();
+        let (browser, open_resources) = {
+            let slot = lock(&self.state);
+            let live = slot.as_ref().ok_or_else(|| FROZEN_ERROR.to_owned())?;
+            (live.handle.clone(), Arc::clone(&live.open_resources))
+        };
         let identity = options.identity.map(crate::identity::valid).transpose()?;
-        let context = UserContext::open(browser, identity, options.time_zone)?;
+        let context = UserContext::open(browser, identity, options.time_zone, open_resources)?;
         Ok(ExportUserContext::new(context))
     }
 
     fn create_cdp_session(&self, target_tab: Option<u64>) -> Result<ExportCdpSession, String> {
-        let session = CdpSession::new(
-            self.browser(),
-            Arc::clone(&self.transport),
-            self.files.clone(),
-            target_tab,
-        )?;
+        let (browser, transport, files, guard) = {
+            let slot = lock(&self.state);
+            let live = slot.as_ref().ok_or_else(|| FROZEN_ERROR.to_owned())?;
+            (
+                live.handle.clone(),
+                Arc::clone(&live.transport),
+                live.files.clone(),
+                live.open_resources.track_cdp_session(),
+            )
+        };
+        let session = CdpSession::new(browser, transport, files, target_tab, guard)?;
         Ok(ExportCdpSession::new(session))
     }
 
@@ -286,12 +317,17 @@ impl GuestBrowser for BrowserResource {
         &self,
         ws_base_url: Option<String>,
     ) -> Result<ExportWebdriverCore, String> {
-        let core = WebdriverCore::new(
-            self.browser(),
-            Arc::clone(&self.transport),
-            self.files.clone(),
-            ws_base_url,
-        );
+        let (browser, transport, files, guard) = {
+            let slot = lock(&self.state);
+            let live = slot.as_ref().ok_or_else(|| FROZEN_ERROR.to_owned())?;
+            (
+                live.handle.clone(),
+                Arc::clone(&live.transport),
+                live.files.clone(),
+                live.open_resources.track_webdriver_session(),
+            )
+        };
+        let core = WebdriverCore::new(browser, transport, files, ws_base_url, guard);
         Ok(ExportWebdriverCore::new(core))
     }
 
@@ -300,18 +336,20 @@ impl GuestBrowser for BrowserResource {
         source: ExtensionSource,
         grant: ExtensionGrant,
     ) -> Result<String, WireExtensionInstallError> {
+        let handle = self
+            .live_handle()
+            .map_err(WireExtensionInstallError::InvalidPackage)?;
         let source = extension_source(source).map_err(WireExtensionInstallError::InvalidPackage)?;
         let installed = match grant {
             ExtensionGrant::Declared => runtime::drive_sync(
-                self.handle
-                    .install_extension_declared(source, InstallLifetime::Persistent),
+                handle.install_extension_declared(source, InstallLifetime::Persistent),
             )
             .map_err(WireExtensionInstallError::InvalidPackage)?,
             ExtensionGrant::Listed(lists) => {
                 let granted = extension_grant(lists).map_err(|error| {
                     WireExtensionInstallError::InvalidPackage(format!("grant: {error}"))
                 })?;
-                runtime::drive_sync(self.handle.install_extension(
+                runtime::drive_sync(handle.install_extension(
                     source,
                     granted,
                     InstallLifetime::Persistent,
@@ -325,14 +363,18 @@ impl GuestBrowser for BrowserResource {
     }
 
     fn uninstall_extension(&self, id: String) -> Result<(), String> {
+        let handle = self.live_handle()?;
         let id = extension_id(&id)?;
-        self.handle
+        handle
             .uninstall_extension(id)
             .map_err(|error| error.to_string())
     }
 
     fn extensions(&self) -> Vec<InstalledExtension> {
-        self.handle
+        let Ok(handle) = self.live_handle() else {
+            return Vec::new();
+        };
+        handle
             .extensions()
             .into_iter()
             .map(|extension| InstalledExtension {
@@ -351,16 +393,16 @@ impl GuestBrowser for BrowserResource {
         id: String,
         tab: Option<u64>,
     ) -> Result<ExtensionAction, String> {
+        let handle = self.live_handle()?;
         let id = extension_id(&id)?;
-        if self
-            .handle
+        if handle
             .extensions()
             .iter()
             .all(|extension| extension.id != id)
         {
             return Err(format!("no such extension: {id}"));
         }
-        let view = self.handle.extension_action_view(id, tab.map(TabId::new));
+        let view = handle.extension_action_view(id, tab.map(TabId::new));
         Ok(ExtensionAction {
             extension: view.extension.to_string(),
             tab,
@@ -374,16 +416,26 @@ impl GuestBrowser for BrowserResource {
     }
 
     fn register_font(&self, data: Vec<u8>) -> u32 {
+        let Ok(handle) = self.live_handle() else {
+            return 0;
+        };
         let count = renderer::Fonts::system().register_fallback_font(data.clone());
         if count == 0 {
             return 0;
         }
-        let _ = self.handle.register_font(data);
-        u32::try_from(count).unwrap_or(u32::MAX)
+        let _ = handle.register_font(data);
+        let added = u32::try_from(count).unwrap_or(u32::MAX);
+        if let Some(live) = lock(&self.state).as_mut() {
+            live.font_family_count = live.font_family_count.saturating_add(added);
+        }
+        added
     }
 
     fn complete_fetch(&self, id: u64, outcome: Result<FetchResponse, FetchError>) -> bool {
-        if !self.transport.complete(id, outcome) {
+        let Some(transport) = self.live_transport() else {
+            return false;
+        };
+        if !transport.complete(id, outcome) {
             return false;
         }
         let _ = runtime::pump();
@@ -396,7 +448,10 @@ impl GuestBrowser for BrowserResource {
         id: u64,
         outcome: Result<Vec<(String, Vec<u8>)>, WireFileReadError>,
     ) -> bool {
-        if !self.files.complete_files(id, outcome) {
+        let Some(files) = self.live_files() else {
+            return false;
+        };
+        if !files.complete_files(id, outcome) {
             return false;
         }
         let _ = runtime::pump();
@@ -409,7 +464,10 @@ impl GuestBrowser for BrowserResource {
         id: u64,
         outcome: Result<ExtensionFiles, WireFileReadError>,
     ) -> bool {
-        if !self.files.complete_extension(id, outcome) {
+        let Some(files) = self.live_files() else {
+            return false;
+        };
+        if !files.complete_extension(id, outcome) {
             return false;
         }
         let _ = runtime::pump();
@@ -418,7 +476,10 @@ impl GuestBrowser for BrowserResource {
 
     // https://websockets.spec.whatwg.org/#websocket-opening-handshake
     fn complete_websocket(&self, id: u64, outcome: Result<WebsocketOpen, FetchError>) -> bool {
-        if !self.transport.complete_websocket(id, outcome) {
+        let Some(transport) = self.live_transport() else {
+            return false;
+        };
+        if !transport.complete_websocket(id, outcome) {
             return false;
         }
         let _ = runtime::pump();
@@ -427,7 +488,10 @@ impl GuestBrowser for BrowserResource {
 
     // https://websockets.spec.whatwg.org/#receiving-a-message
     fn receive_websocket(&self, id: u64, message: WebsocketMessage) -> bool {
-        if !self.transport.receive_websocket(id, message) {
+        let Some(transport) = self.live_transport() else {
+            return false;
+        };
+        if !transport.receive_websocket(id, message) {
             return false;
         }
         let _ = runtime::pump();
@@ -436,7 +500,10 @@ impl GuestBrowser for BrowserResource {
 
     // https://websockets.spec.whatwg.org/#close-handshake
     fn closed_websocket(&self, id: u64, clean: bool, code: u16, reason: String) -> bool {
-        if !self.transport.closed_websocket(id, clean, code, reason) {
+        let Some(transport) = self.live_transport() else {
+            return false;
+        };
+        if !transport.closed_websocket(id, clean, code, reason) {
             return false;
         }
         let _ = runtime::pump();
@@ -444,26 +511,46 @@ impl GuestBrowser for BrowserResource {
     }
 
     fn step(&self) -> Option<u64> {
+        if lock(&self.state).is_none() {
+            return None;
+        }
         runtime::step_all()
     }
 
     fn cdp_json_version(&self, ws_host: String) -> String {
-        crate::protocol::cdp_json_version(&self.handle, &ws_host)
+        let Ok(handle) = self.live_handle() else {
+            return "{}".to_owned();
+        };
+        crate::protocol::cdp_json_version(&handle, &ws_host)
     }
 
     fn cdp_json_list(&self, ws_host: String) -> String {
-        crate::protocol::cdp_json_list(&self.handle, &ws_host)
+        let Ok(handle) = self.live_handle() else {
+            return "[]".to_owned();
+        };
+        crate::protocol::cdp_json_list(&handle, &ws_host)
     }
 
     fn cdp_json_protocol(&self) -> String {
         crate::protocol::cdp_json_protocol()
     }
+
+    fn prepare_snapshot(
+        &self,
+        options: PrepareSnapshotOptions,
+    ) -> Result<SnapshotManifest, SnapshotError> {
+        snapshot::prepare(&self.state, options)
+    }
+
+    fn unfreeze_snapshot(&self) -> Result<(), SnapshotError> {
+        snapshot::unfreeze(&self.state)
+    }
 }
 
 impl Drop for BrowserResource {
     fn drop(&mut self) {
-        if let Some(browser) = self.browser.take() {
-            let _ = runtime::drive_sync(browser.close());
+        if let Some(live) = lock(&self.state).take() {
+            let _ = runtime::drive_sync(live.browser.close());
         }
     }
 }

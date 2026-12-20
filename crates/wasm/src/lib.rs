@@ -9,6 +9,7 @@ mod input;
 mod log_sink;
 mod protocol;
 mod runtime;
+mod snapshot;
 mod tab;
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -30,7 +31,8 @@ mod bindings {
 }
 
 use crate::bindings::exports::tinybrowser::browser::engine::{
-    ConsoleLevel as WitConsoleLevel, Cookie, Guest, OriginStorage, StorageEntry,
+    Browser as ExportBrowser, ConsoleLevel as WitConsoleLevel, Cookie, Guest, OriginStorage,
+    RestoreSnapshotOptions, SnapshotError, StorageEntry,
 };
 use crate::browser_resource::BrowserResource;
 use crate::context::UserContext;
@@ -45,6 +47,11 @@ impl Guest for Component {
     type Tab = Tab;
     type CdpSession = CdpSession;
     type WebdriverCore = WebdriverCore;
+
+    fn restore_snapshot(options: RestoreSnapshotOptions) -> Result<ExportBrowser, SnapshotError> {
+        let live = snapshot::restore(&options)?;
+        Ok(ExportBrowser::new(BrowserResource::from_live(live)))
+    }
 }
 
 fn same_site_name(same_site: SameSite) -> &'static str {

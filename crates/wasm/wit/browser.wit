@@ -615,6 +615,85 @@ interface engine {
         is-closed: func() -> bool;
     }
 
+    enum snapshot-mode {
+        boot-only,
+        live,
+    }
+
+    enum in-flight-io-policy {
+        refuse,
+        cancel-all,
+    }
+
+    variant clock-restore-policy {
+        real-time,
+        deterministic(u64),
+    }
+
+    variant rng-restore-policy {
+        host-entropy,
+        deterministic-seed(u64),
+    }
+
+    record prepare-snapshot-options {
+        mode: snapshot-mode,
+        in-flight-io: in-flight-io-policy,
+        drop-render-caches: bool,
+    }
+
+    record restore-snapshot-options {
+        expected-format-version: u32,
+        expected-build-fingerprint: u64,
+        clock: clock-restore-policy,
+        rng: rng-restore-policy,
+        log-level: option<string>,
+    }
+
+    record snapshot-manifest {
+        format-version: u32,
+        build-fingerprint: u64,
+        mode: snapshot-mode,
+        memory-bytes: u64,
+        extension-count: u32,
+        font-family-count: u32,
+    }
+
+    record open-resources-counts {
+        user-contexts: u32,
+        tabs: u32,
+        cdp-sessions: u32,
+        webdriver-sessions: u32,
+    }
+
+    record in-flight-io-counts {
+        fetches: u32,
+        websockets: u32,
+        file-reads: u32,
+        extension-reads: u32,
+    }
+
+    record format-version-mismatch {
+        expected: u32,
+        actual: u32,
+    }
+
+    record build-fingerprint-mismatch {
+        expected: u64,
+        actual: u64,
+    }
+
+    variant snapshot-error {
+        open-resources(open-resources-counts),
+        in-flight-io(in-flight-io-counts),
+        already-frozen,
+        not-frozen,
+        no-snapshot-root,
+        format-version-mismatch(format-version-mismatch),
+        build-mismatch(build-fingerprint-mismatch),
+        unsupported(string),
+        invalid-option(string),
+    }
+
     resource browser {
         constructor(options: browser-options) -> result<browser, string>;
         create-user-context: func(options: user-context-options) -> result<user-context, string>;
@@ -651,7 +730,11 @@ interface engine {
         cdp-json-list: func(ws-host: string) -> string;
         /// https://chromedevtools.github.io/devtools-protocol/#endpoints
         cdp-json-protocol: func() -> string;
+        prepare-snapshot: func(options: prepare-snapshot-options) -> result<snapshot-manifest, snapshot-error>;
+        unfreeze-snapshot: func() -> result<_, snapshot-error>;
     }
+
+    restore-snapshot: func(options: restore-snapshot-options) -> result<browser, snapshot-error>;
 
     resource cdp-session {
         handle-message: func(text: string) -> result<_, string>;

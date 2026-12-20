@@ -103,7 +103,7 @@ export type {
   WitStorageState,
   WitTabState,
 } from "./types.js";
-export type { Instantiate } from "./instantiate.js";
+export type { Instantiate, InstantiateCore } from "./instantiate.js";
 export {
   BrowserDisposedError,
   DomNodeError,
@@ -146,6 +146,7 @@ export type {
   IdleOptions,
   NavigationOptions,
   OpenedTab,
+  RestoreTinyBrowserOptions,
   TinyBrowserOptions,
 } from "./driver.js";
 
@@ -216,3 +217,31 @@ export type {
   WasiService,
   WasiSinks,
 } from "./wasi.js";
+
+export {
+  ClockRestorePolicySchema,
+  InFlightIoCountsSchema,
+  InFlightIoPolicySchema,
+  OpenResourcesCountsSchema,
+  PrepareSnapshotOptionsSchema,
+  RngRestorePolicySchema,
+  SNAPSHOT_FORMAT_VERSION,
+  SnapshotError,
+  SnapshotErrorReasonSchema,
+  SnapshotManifestSchema,
+  SnapshotModeSchema,
+  WASM_PAGE_BYTES,
+} from "./snapshot.js";
+export type {
+  BrowserSnapshot,
+  ClockRestorePolicy,
+  InFlightIoCounts,
+  InFlightIoPolicy,
+  OpenResourcesCounts,
+  PrepareSnapshotOptions,
+  RestoreSnapshotOptions,
+  RngRestorePolicy,
+  SnapshotErrorReason,
+  SnapshotManifest,
+  SnapshotMode,
+} from "./snapshot.js";
