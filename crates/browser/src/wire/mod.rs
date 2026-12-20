@@ -520,6 +520,19 @@ pub enum StorageCall {
     BlobUnload {
         scope: u64,
     },
+    // https://html.spec.whatwg.org/multipage/webappapis.html#creating-a-classic-script
+    CodeCacheGet {
+        origin: SerializedOrigin,
+        url: String,
+        source_hash: [u8; 32],
+    },
+    CodeCachePut {
+        origin: SerializedOrigin,
+        url: String,
+        source_hash: [u8; 32],
+        #[serde(with = "net::wire_bytes::vec_u8")]
+        bytecode: Vec<u8>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -614,6 +627,8 @@ pub enum ServiceReply {
     StorageChanged(Result<Option<StorageChange>, StorageError>),
     BlobUrl(Option<String>),
     Blob(Option<renderer::BlobRecord>),
+    CodeCacheHit(#[serde(with = "net::wire_bytes::vec_u8")] Vec<u8>),
+    CodeCacheMiss,
     Window(Option<WindowId>),
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps
     OpenedWindow(Option<renderer::OpenedWindow>),
@@ -647,7 +662,8 @@ impl ServiceReply {
                 StorageCall::CookieSet { .. }
                 | StorageCall::CookieStoreSet { .. }
                 | StorageCall::BlobRevoke { .. }
-                | StorageCall::BlobUnload { .. },
+                | StorageCall::BlobUnload { .. }
+                | StorageCall::CodeCachePut { .. },
             )
             | ServiceCall::Messaging(MessagingCall::BroadcastPost { .. })
             | ServiceCall::WebSocket(
@@ -683,6 +699,7 @@ impl ServiceReply {
             ) => ServiceReply::StorageChanged(Ok(None)),
             ServiceCall::Storage(StorageCall::BlobCreate { .. }) => ServiceReply::BlobUrl(None),
             ServiceCall::Storage(StorageCall::BlobResolve { .. }) => ServiceReply::Blob(None),
+            ServiceCall::Storage(StorageCall::CodeCacheGet { .. }) => ServiceReply::CodeCacheMiss,
             ServiceCall::BrowsingContext(
                 BrowsingContextCall::NavigateNamed { .. } | BrowsingContextCall::Opener,
             ) => ServiceReply::Window(None),

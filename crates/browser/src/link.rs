@@ -2384,7 +2384,51 @@ impl StorageRouter<'_> {
                 self.blob_revoke(scope, &origin, &url)
             }
             StorageCall::BlobUnload { scope } => Ok(self.blob_unload(scope)),
+            StorageCall::CodeCacheGet {
+                origin,
+                url,
+                source_hash,
+            } => self.code_cache_get(&origin, url, source_hash),
+            StorageCall::CodeCachePut {
+                origin,
+                url,
+                source_hash,
+                bytecode,
+            } => self.code_cache_put(&origin, url, source_hash, bytecode),
         }
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#creating-a-classic-script
+    fn code_cache_get(
+        &self,
+        origin: &renderer::SerializedOrigin,
+        url: String,
+        source_hash: [u8; 32],
+    ) -> Result<ServiceReply, RendererViolation> {
+        let origin = self.key(origin)?;
+        let bytecode = self
+            .authority
+            .partition
+            .code_cache
+            .get(origin, url, source_hash);
+        Ok(bytecode.map_or(ServiceReply::CodeCacheMiss, |bytes| {
+            ServiceReply::CodeCacheHit(bytes.to_vec())
+        }))
+    }
+
+    fn code_cache_put(
+        &self,
+        origin: &renderer::SerializedOrigin,
+        url: String,
+        source_hash: [u8; 32],
+        bytecode: Vec<u8>,
+    ) -> Result<ServiceReply, RendererViolation> {
+        let origin = self.key(origin)?;
+        self.authority
+            .partition
+            .code_cache
+            .put(origin, url, source_hash, bytecode);
+        Ok(ServiceReply::Unit)
     }
 
     fn blob_create(

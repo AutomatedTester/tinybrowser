@@ -6,6 +6,7 @@ mod browser;
 mod carrier;
 #[cfg(not(target_family = "wasm"))]
 pub mod child;
+mod code_cache;
 mod config;
 mod context;
 mod download;
