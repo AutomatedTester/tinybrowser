@@ -81,6 +81,7 @@
   "scripts": {
     "build": "bun run scripts/build-wasm.ts",
     "test": "vitest run",
+    "demo:snapshot": "bun examples/snapshot-demo.ts",
     "test:tear": "tear test --runs 300 --seed 7",
     "mutants": "stryker run",
     "typecheck": "tsc --noEmit",
