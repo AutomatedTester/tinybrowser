@@ -14,6 +14,7 @@ import {
   domWebSocket,
   fetchHttpClientLayer,
   type BrowserExtension,
+  type BrowserSnapshot,
   type BrowserTab,
   type HopSettledInfo,
   type IdleOptions,
@@ -25,6 +26,7 @@ import {
 import { instantiate } from "@tinybrowser/wasm/instantiate"
 
 import { UBOL_PUBLIC_PATH } from "../../lib/ubol"
+import { decodeSnapshotFile, encodeSnapshotFile } from "../snapshot-file"
 import { wasmModuleUrl } from "../wasm-assets"
 import type {
   WorkerInboundMessage,
@@ -149,9 +151,22 @@ const NetworkLayer = Network.layer({
   ),
 )
 
-const WasmModuleLayer = WasmModule.layerLoader((name) =>
-  WebAssembly.compileStreaming(pageFetch(wasmModuleUrl(name))),
-)
+const compiledModules = new Map<string, Promise<WebAssembly.Module>>()
+
+function loadCompiledModule(name: string): Promise<WebAssembly.Module> {
+  const existing = compiledModules.get(name)
+  if (existing !== undefined) return existing
+  const pending = WebAssembly.compileStreaming(pageFetch(wasmModuleUrl(name))).catch(
+    (cause: unknown) => {
+      compiledModules.delete(name)
+      throw cause
+    },
+  )
+  compiledModules.set(name, pending)
+  return pending
+}
+
+const WasmModuleLayer = WasmModule.layerLoader((name) => loadCompiledModule(name))
 
 const BrowserLayer = TinyBrowser.layer({ instantiate }).pipe(
   Layer.provide(WasmModuleLayer),
@@ -165,7 +180,8 @@ const BrowserLayer = TinyBrowser.layer({ instantiate }).pipe(
   Layer.provide(Wasi.layer()),
 )
 
-const runtime = ManagedRuntime.make(BrowserLayer)
+const initialRuntime = ManagedRuntime.make(BrowserLayer)
+let mainRuntime: { dispose: () => Promise<void> } = initialRuntime
 
 let browser: TinyBrowserInstance | undefined
 let installedExtension: BrowserExtension | null = null
@@ -177,8 +193,23 @@ const tabs = new Map<number, { tab: BrowserTab; contextId: number }>()
 const viewports = new Map<number, { width: number; height: number; scale: number }>()
 const abortControllers = new Map<number, AbortController>()
 
+interface ForkEntry {
+  forkId: number
+  tabId: number
+  runtime: { dispose: () => Promise<void> }
+  instance: TinyBrowserInstance
+  context: UserContext
+  tab: BrowserTab
+  markMain: () => void
+}
+
+const snapshots = new Map<number, BrowserSnapshot>()
+const forks = new Map<number, ForkEntry>()
+
 let nextContextId = 1
 let nextTabId = 1
+let nextSnapshotId = 1
+let nextForkId = 1
 
 function loadUbolFiles(): Promise<Record<string, Uint8Array>> {
   if (ubolFiles !== undefined) return Promise.resolve(ubolFiles)
@@ -212,7 +243,7 @@ function scheduleIdlePreload(): void {
 
 async function ensureBrowser(fontUrl?: string): Promise<TinyBrowserInstance> {
   if (browser !== undefined) return browser
-  const instance = await runtime.runPromise(
+  const instance = await initialRuntime.runPromise(
     Effect.gen(function* () {
       return yield* TinyBrowser
     }),
@@ -675,6 +706,245 @@ async function handleRequest(request: WorkerRequest): Promise<void> {
         setViewportCached(request.tabId, width, request.minSize)
         const height = clamp(tab.contentSize().height, request.maxHeight)
         respond(request, { width, height })
+        return
+      }
+      case "captureSnapshot": {
+        const instance = await ensureBrowser()
+        const entry = tabs.get(request.tabId)
+        const activeContext = entry === undefined ? undefined : contexts.get(entry.contextId)
+        const activeContextId = activeContext?.id ?? null
+        const activeTabId = entry === undefined ? null : entry.tab.id.toString()
+        const started = performance.now()
+        let snapshot: BrowserSnapshot
+        try {
+          snapshot = instance.prepareSnapshot({
+            mode: "live-tabs",
+            inFlightIo: "abort-pending",
+            dropRenderCaches: false,
+          })
+        } finally {
+          if (instance.isFrozen()) instance.unfreezeSnapshot()
+        }
+        const captureMs = Math.max(1, Math.round(performance.now() - started))
+        const snapshotId = nextSnapshotId
+        nextSnapshotId += 1
+        snapshots.set(snapshotId, snapshot)
+        const tabCount = snapshot.manifest.userContexts.reduce(
+          (total, ctx) => total + ctx.tabs.length,
+          0,
+        )
+        respond(request, {
+          snapshotId,
+          captureMs,
+          rawBytes: snapshot.memory.byteLength,
+          formatVersion: snapshot.manifest.formatVersion,
+          contextCount: snapshot.manifest.userContexts.length,
+          tabCount,
+          wallMs: snapshot.clock.wallMs,
+          activeContextId,
+          activeTabId,
+        })
+        return
+      }
+      case "exportSnapshot": {
+        const snapshot = snapshots.get(request.snapshotId)
+        if (snapshot === undefined) throw new Error(`unknown snapshot: ${request.snapshotId}`)
+        const encoded = encodeSnapshotFile(snapshot)
+        const { bytes, buffer } = transferableBytes(encoded)
+        respond(request, bytes, [buffer])
+        return
+      }
+      case "importSnapshot": {
+        const started = performance.now()
+        const snapshot = decodeSnapshotFile(request.bytes)
+        const captureMs = Math.max(1, Math.round(performance.now() - started))
+        const snapshotId = nextSnapshotId
+        nextSnapshotId += 1
+        snapshots.set(snapshotId, snapshot)
+        const firstCtx = snapshot.manifest.userContexts[0]
+        const firstTab = firstCtx?.tabs[0]
+        const tabCount = snapshot.manifest.userContexts.reduce(
+          (total, ctx) => total + ctx.tabs.length,
+          0,
+        )
+        respond(request, {
+          snapshotId,
+          captureMs,
+          rawBytes: snapshot.memory.byteLength,
+          compressedBytes: request.bytes.byteLength,
+          formatVersion: snapshot.manifest.formatVersion,
+          contextCount: snapshot.manifest.userContexts.length,
+          tabCount,
+          wallMs: snapshot.clock.wallMs,
+          activeContextId: firstCtx?.id ?? null,
+          activeTabId: firstTab === undefined ? null : firstTab.toString(),
+        })
+        return
+      }
+      case "forkFromSnapshot": {
+        const snapshot = snapshots.get(request.snapshotId)
+        if (snapshot === undefined) throw new Error(`unknown snapshot: ${request.snapshotId}`)
+        const targetCtxMeta =
+          request.contextId === undefined
+            ? snapshot.manifest.userContexts[0]
+            : (snapshot.manifest.userContexts.find((ctx) => ctx.id === request.contextId) ??
+              snapshot.manifest.userContexts[0])
+        if (targetCtxMeta === undefined) {
+          throw new Error("snapshot contains no user contexts to restore")
+        }
+        const targetTabId =
+          request.tabId === undefined
+            ? targetCtxMeta.tabs[0]
+            : (targetCtxMeta.tabs.find((id) => id.toString() === request.tabId) ??
+              targetCtxMeta.tabs[0])
+        if (targetTabId === undefined) {
+          throw new Error("snapshot user context contains no tabs to restore")
+        }
+
+        let networkHops = 0
+        let isMain = false
+        const forkNetworkLayer = Network.layer({
+          onHopStart: (info) => {
+            if (isMain) {
+              post({
+                kind: "hop-start",
+                info: {
+                  id: Number(info.request.id),
+                  owner: Number(info.request.owner),
+                  method: info.request.method,
+                  url: info.request.url,
+                },
+              })
+              return
+            }
+            networkHops += 1
+          },
+          onHopSettled: (info) => {
+            if (isMain) {
+              post({ kind: "hop-settled", record: wireHopRecord(info) })
+            }
+          },
+        }).pipe(
+          Layer.provide(
+            ProxyHttpClient.layer({ endpoint: "/api/hop" }).pipe(Layer.provide(PageHttpClient)),
+          ),
+        )
+        const forkLayer = TinyBrowser.layerFromSnapshot({
+          instantiate,
+          snapshot,
+          restore: {
+            clock: { kind: "advance-to-host" },
+            rng: { kind: "reseed-from-host" },
+          },
+        }).pipe(
+          Layer.provide(WasmModuleLayer),
+          Layer.provide(forkNetworkLayer),
+          Layer.provide(
+            ProxyWebSocket.layer({ endpoint: "/api/hop-ws" }).pipe(
+              Layer.provide(WebSocketFactory.layer(domWebSocket)),
+            ),
+          ),
+          Layer.provide(MemoryFileSystem.layer({})),
+          Layer.provide(Wasi.layer()),
+        )
+
+        const started = performance.now()
+        const forkRuntime = ManagedRuntime.make(forkLayer)
+        try {
+          const {
+            instance: forkInstance,
+            context,
+            tab,
+          } = await forkRuntime.runPromise(
+            Effect.gen(function* () {
+              const inst = yield* TinyBrowser
+              const ctx = yield* TinyBrowser.bindUserContext(targetCtxMeta.id)
+              const boundTab = ctx.bindTab(targetTabId)
+              return { instance: inst, context: ctx, tab: boundTab }
+            }),
+          )
+          const restoreMs = Math.max(1, Math.round(performance.now() - started))
+          const forkId = nextForkId
+          nextForkId += 1
+          const tabId = registerTab(tab, -forkId)
+          setScaleCached(tabId, request.scale)
+          setViewportCached(tabId, request.width, request.height)
+          forks.set(forkId, {
+            forkId,
+            tabId,
+            runtime: forkRuntime,
+            instance: forkInstance,
+            context,
+            tab,
+            markMain: () => {
+              isMain = true
+            },
+          })
+          respond(request, {
+            forkId,
+            tabId,
+            restoreMs,
+            networkHops,
+            url: tab.url(),
+            title: tab.title(),
+          })
+        } catch (cause: unknown) {
+          await forkRuntime.dispose()
+          throw cause
+        }
+        return
+      }
+      case "promoteFork": {
+        const fork = forks.get(request.forkId)
+        if (fork === undefined) throw new Error(`unknown fork: ${request.forkId}`)
+        forks.delete(request.forkId)
+        const newContextId = nextContextId
+        nextContextId += 1
+        contexts.set(newContextId, fork.context)
+        tabs.set(fork.tabId, { tab: fork.tab, contextId: newContextId })
+        for (const ctxId of Array.from(contexts.keys())) {
+          if (ctxId === newContextId) continue
+          disposeContextById(ctxId)
+        }
+        const oldRuntime = mainRuntime
+        mainRuntime = fork.runtime
+        browser = fork.instance
+        installedExtension = null
+        fork.markMain()
+        await oldRuntime.dispose()
+        respond(request, {
+          contextId: newContextId,
+          tabId: fork.tabId,
+          url: fork.tab.url(),
+          title: fork.tab.title(),
+        })
+        return
+      }
+      case "disposeFork": {
+        const fork = forks.get(request.forkId)
+        if (fork !== undefined) {
+          forks.delete(request.forkId)
+          disposeTabById(fork.tabId)
+          if (!fork.context.isDisposed()) fork.context.dispose()
+          await fork.runtime.dispose()
+        }
+        respond(request, undefined)
+        return
+      }
+      case "disposeAllForks": {
+        const list = Array.from(forks.values())
+        forks.clear()
+        for (const fork of list) {
+          disposeTabById(fork.tabId)
+          if (!fork.context.isDisposed()) fork.context.dispose()
+          await fork.runtime.dispose()
+        }
+        respond(request, undefined)
+        return
+      }
+      case "disposeSnapshot": {
+        snapshots.delete(request.snapshotId)
+        respond(request, undefined)
         return
       }
       default: {

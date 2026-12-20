@@ -39,11 +39,19 @@ import {
 } from "./engine"
 import type { DemoContext, WorkerOpenedTab } from "./panels/context"
 import type { WorkerBrowser, WorkerTab } from "./worker/client"
-import { DEFAULT_LAB, QUICK_SITES, type LabId } from "./labs"
+import {
+  DEFAULT_LAB,
+  QUICK_SITES,
+  SNAPSHOT_SITES,
+  labHash,
+  parseLabFromHash,
+  type LabId,
+} from "./labs"
 import { AgentPanel } from "./panels/AgentPanel"
 import { ElementsPanel } from "./panels/ElementsPanel"
 import { NotAnIframe, NOT_AN_IFRAME_URL } from "./labs/NotAnIframe"
 import { ScreenshotLab } from "./labs/ScreenshotLab"
+import { SnapshotLab } from "./labs/SnapshotLab"
 import { ExtensionPane, WebExtensionControls } from "./labs/WebExtensionLab"
 import { ConsolePanel } from "./shell/ConsolePanel"
 import { LabSwitch } from "./shell/LabSwitch"
@@ -835,6 +843,35 @@ export function DemoApp() {
     for (const line of results) note(line)
   }
 
+  async function promoteForkToMain(forkId: number): Promise<{ url: string; title: string }> {
+    if (!browser) throw new Error("tinybrowser is still booting.")
+    sessionA?.pump?.controller.abort()
+    sessionB?.pump?.controller.abort()
+    sessionB = null
+    const promoted = await browser.promoteFork(forkId)
+    const nextSession: SessionState = {
+      slot: "a",
+      label: "Profile A",
+      lastSource: { kind: "url", url: promoted.url },
+      context: promoted.context,
+      tab: promoted.tab,
+      lastRgba: null,
+      navigated: true,
+      contentReady: true,
+      viewport: null,
+      pump: null,
+    }
+    watchSession(nextSession)
+    sessionA = nextSession
+    setActiveSlotSignal("a")
+    setUrl(promoted.url)
+    await syncHistoryButtons(nextSession.tab)
+    setRevision((value) => value + 1)
+    void refreshStorageView()
+    await renderStage()
+    return { url: promoted.url, title: promoted.title }
+  }
+
   async function ensureSessionB(): Promise<void> {
     if (!browser || sessionB !== null || sessionA === null) return
     sessionB = await openSession(browser, {
@@ -1117,8 +1154,17 @@ export function DemoApp() {
     await openUrlInActive(LIVE_PAGE_URL)
   }
 
+  function syncLabHash(id: LabId): void {
+    if (typeof window === "undefined") return
+    const target = labHash(id)
+    if (window.location.hash === target) return
+    const nextUrl = window.location.pathname + window.location.search + target
+    window.history.replaceState(null, "", nextUrl)
+  }
+
   async function selectLab(id: LabId): Promise<void> {
     setLab(id)
+    syncLabHash(id)
     if (!ready()) return
     resetInspection()
     redrawOverlays(null)
@@ -1141,6 +1187,11 @@ export function DemoApp() {
       case "web-extension":
         setStageMode("single")
         await setActiveSlot("a")
+        break
+      case "snapshot":
+        setStageMode("single")
+        await setActiveSlot("a")
+        await openUrlInActive(SNAPSHOT_SITES[0].url)
         break
       case "html":
         setStageMode("single")
@@ -1186,15 +1237,20 @@ export function DemoApp() {
       })
 
       setReady(true)
+      flush()
 
-      const live = sessionA
-      const loadedLive = await openUrlInActive(LIVE_PAGE_URL)
-      const replaced = live.lastSource.kind !== "url" || live.lastSource.url !== LIVE_PAGE_URL
-      if (!loadedLive && !replaced) {
-        await openFixtureInActive("https://demo.tinybrowser.invalid/", interactiveAppHtml)
-        note("Could not reach /api/hop. Loaded the playground fixture instead.", "error")
+      if (untrack(lab) === "snapshot") {
+        await selectLab("snapshot")
+      } else {
+        const live = sessionA
+        const loadedLive = await openUrlInActive(LIVE_PAGE_URL)
+        const replaced = live.lastSource.kind !== "url" || live.lastSource.url !== LIVE_PAGE_URL
+        if (!loadedLive && !replaced) {
+          await openFixtureInActive("https://demo.tinybrowser.invalid/", interactiveAppHtml)
+          note("Could not reach /api/hop. Loaded the playground fixture instead.", "error")
+        }
+        if (lab() !== DEFAULT_LAB) void selectLab(lab())
       }
-      if (lab() !== DEFAULT_LAB) void selectLab(lab())
     } catch (error: unknown) {
       setConsoleEntries([
         {
@@ -1211,8 +1267,21 @@ export function DemoApp() {
   }
 
   onSettled(() => {
+    const initialHashLab = parseLabFromHash(window.location.hash)
+    if (initialHashLab !== null) {
+      setLab(initialHashLab)
+      document.getElementById("demo")?.scrollIntoView({ behavior: "auto", block: "start" })
+    }
+    const onHashChange = (): void => {
+      const target = parseLabFromHash(window.location.hash)
+      if (target !== null && target !== untrack(lab)) {
+        void selectLab(target)
+      }
+    }
+    window.addEventListener("hashchange", onHashChange)
     void boot()
     return () => {
+      window.removeEventListener("hashchange", onHashChange)
       if (diffTimer !== null) clearTimeout(diffTimer)
       if (viewportFrame !== null) cancelAnimationFrame(viewportFrame)
       if (viewportResizeTimer !== null) clearTimeout(viewportResizeTimer)
@@ -1349,9 +1418,9 @@ export function DemoApp() {
           <div class="lab-panes" data-panes={panesFor(lab())}>
             <section class="engine-pane" aria-label="tinybrowser viewport">
               <Show when={lab() !== "iframe"}>{addressBar()}</Show>
-              <Show when={lab() === "browse"}>
+              <Show when={lab() === "browse" || lab() === "snapshot"}>
                 <div class="quick-sites" role="group" aria-label="Quick sites">
-                  <For each={QUICK_SITES}>
+                  <For each={lab() === "snapshot" ? SNAPSHOT_SITES : QUICK_SITES}>
                     {(site) => (
                       <button
                         type="button"
@@ -1496,6 +1565,10 @@ export function DemoApp() {
                 </button>
               </div>
             </div>
+          </Show>
+
+          <Show when={lab() === "snapshot"}>
+            <SnapshotLab ctx={ctx} browser={() => browser} onPromoteFork={promoteForkToMain} />
           </Show>
 
           <Show when={lab() === "screenshot"}>

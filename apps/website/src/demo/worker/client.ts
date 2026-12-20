@@ -19,7 +19,9 @@ import type {
   CanGoBackForward,
   ExtensionInfoWire,
   FitPopupResult,
+  ForkInfoWire,
   OpenedTabWire,
+  SnapshotMetaWire,
   RenderResult,
   RequestFields,
   StepWireResult,
@@ -31,7 +33,17 @@ import type {
   WireHopRecord,
 } from "./protocol"
 
-export type { WorkerScreenshotOptions }
+export type { ForkInfoWire, SnapshotMetaWire, WorkerScreenshotOptions }
+
+export interface WorkerFork {
+  readonly forkId: number
+  readonly tab: WorkerTab
+  readonly restoreMs: number
+  readonly networkHops: number
+  readonly url: string
+  readonly title: string
+  dispose: () => Promise<void>
+}
 
 export interface WorkerNavigationOptions {
   waitUntil?: WaitUntil
@@ -106,6 +118,27 @@ export class WorkerBrowser {
     this.worker = worker
     this.handlers = handlers
     worker.addEventListener("message", this.onMessage)
+    worker.addEventListener("error", this.onError)
+    worker.addEventListener("messageerror", this.onMessageError)
+  }
+
+  private readonly failAll = (reason: string): void => {
+    const error = new Error(reason)
+    for (const [id, pending] of this.pending) {
+      this.pending.delete(id)
+      pending.cleanup()
+      pending.reject(error)
+    }
+  }
+
+  private readonly onError = (event: ErrorEvent): void => {
+    const detail =
+      event.message || (event.filename ? `failed to load ${event.filename}` : "worker crashed")
+    this.failAll(`Worker error: ${detail}`)
+  }
+
+  private readonly onMessageError = (): void => {
+    this.failAll("Worker message deserialization failed")
   }
 
   private readonly onMessage = (event: MessageEvent<WorkerOutboundMessage>): void => {
@@ -213,6 +246,74 @@ export class WorkerBrowser {
     }
     this.extension = new WorkerExtension(this, info)
     return this.extension
+  }
+
+  async captureSnapshot(tab: WorkerTab): Promise<SnapshotMetaWire> {
+    return this.request("captureSnapshot", { tabId: tab.tabId })
+  }
+
+  async exportSnapshot(snapshotId: number): Promise<Uint8Array> {
+    return this.request("exportSnapshot", { snapshotId })
+  }
+
+  async importSnapshot(bytes: Uint8Array): Promise<SnapshotMetaWire> {
+    return this.request("importSnapshot", { bytes })
+  }
+
+  async forkFromSnapshot(options: {
+    snapshotId: number
+    contextId?: string | null
+    tabId?: string | null
+    width: number
+    height: number
+    scale: number
+  }): Promise<WorkerFork> {
+    const fields: RequestFields<"forkFromSnapshot"> = {
+      snapshotId: options.snapshotId,
+      width: options.width,
+      height: options.height,
+      scale: options.scale,
+    }
+    if (options.contextId !== undefined && options.contextId !== null) {
+      fields.contextId = options.contextId
+    }
+    if (options.tabId !== undefined && options.tabId !== null) {
+      fields.tabId = options.tabId
+    }
+    const info = await this.request("forkFromSnapshot", fields)
+    const tab = new WorkerTab(this, info.tabId, null)
+    return {
+      forkId: info.forkId,
+      tab,
+      restoreMs: info.restoreMs,
+      networkHops: info.networkHops,
+      url: info.url,
+      title: info.title,
+      dispose: async () => {
+        tab.setEventListener(null)
+        await this.request("disposeFork", { forkId: info.forkId })
+      },
+    }
+  }
+
+  async promoteFork(forkId: number): Promise<{
+    context: WorkerUserContext
+    tab: WorkerTab
+    url: string
+    title: string
+  }> {
+    const result = await this.request("promoteFork", { forkId })
+    const context = new WorkerUserContext(this, result.contextId)
+    const tab = context.wrapTab(result.tabId)
+    return { context, tab, url: result.url, title: result.title }
+  }
+
+  async disposeAllForks(): Promise<void> {
+    await this.request("disposeAllForks", {})
+  }
+
+  async disposeSnapshot(snapshotId: number): Promise<void> {
+    await this.request("disposeSnapshot", { snapshotId })
   }
 
   async createUserContext(): Promise<WorkerUserContext> {

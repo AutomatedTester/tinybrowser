@@ -168,6 +168,22 @@ html:not([data-js]) #theme-toggle {
   overflow-x: auto;
 }
 
+.astro-code.code-block {
+  background-color: var(--bg-1) !important;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .astro-code.code-block,
+  :root:not([data-theme="light"]) .astro-code.code-block span {
+    color: var(--shiki-dark) !important;
+  }
+}
+
+[data-theme="dark"] .astro-code.code-block,
+[data-theme="dark"] .astro-code.code-block span {
+  color: var(--shiki-dark) !important;
+}
+
 .code-block-wrap {
   white-space: pre-wrap;
   word-break: break-word;

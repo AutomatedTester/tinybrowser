@@ -9,4 +9,9 @@ interface Props {
 const { code, lang } = Astro.props
 ---
 
-<Code code={code} lang={lang} theme="vitesse-light" class="code-block" />
+<Code
+  code={code}
+  lang={lang}
+  themes={{ light: "vitesse-light", dark: "vitesse-dark" }}
+  class="code-block"
+/>

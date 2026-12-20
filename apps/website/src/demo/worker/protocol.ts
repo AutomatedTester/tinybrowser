@@ -85,6 +85,35 @@ export interface ExtensionInfoWire {
   version: string
 }
 
+export interface SnapshotMetaWire {
+  snapshotId: number
+  captureMs: number
+  rawBytes: number
+  compressedBytes?: number
+  formatVersion: number
+  contextCount: number
+  tabCount: number
+  wallMs: number
+  activeContextId: string | null
+  activeTabId: string | null
+}
+
+export interface ForkInfoWire {
+  forkId: number
+  tabId: number
+  restoreMs: number
+  networkHops: number
+  url: string
+  title: string
+}
+
+export interface PromoteForkResult {
+  contextId: number
+  tabId: number
+  url: string
+  title: string
+}
+
 export type WorkerRequest =
   | { kind: "request"; requestId: number; method: "init"; fontUrl?: string }
   | { kind: "request"; requestId: number; method: "setUbolEnabled"; enabled: boolean }
@@ -283,6 +312,24 @@ export type WorkerRequest =
       maxHeight: number
       minSize: number
     }
+  | { kind: "request"; requestId: number; method: "captureSnapshot"; tabId: number }
+  | { kind: "request"; requestId: number; method: "exportSnapshot"; snapshotId: number }
+  | { kind: "request"; requestId: number; method: "importSnapshot"; bytes: Uint8Array }
+  | {
+      kind: "request"
+      requestId: number
+      method: "forkFromSnapshot"
+      snapshotId: number
+      contextId?: string
+      tabId?: string
+      width: number
+      height: number
+      scale: number
+    }
+  | { kind: "request"; requestId: number; method: "promoteFork"; forkId: number }
+  | { kind: "request"; requestId: number; method: "disposeFork"; forkId: number }
+  | { kind: "request"; requestId: number; method: "disposeAllForks" }
+  | { kind: "request"; requestId: number; method: "disposeSnapshot"; snapshotId: number }
 
 export type WorkerMethod = WorkerRequest["method"]
 
@@ -346,6 +393,14 @@ export interface WorkerResultByMethod {
   extensionActionView: { tab: number | null }
   extensionTriggerAction: { tabId: number } | null
   fitPopup: FitPopupResult
+  captureSnapshot: SnapshotMetaWire
+  exportSnapshot: Uint8Array
+  importSnapshot: SnapshotMetaWire
+  forkFromSnapshot: ForkInfoWire
+  promoteFork: PromoteForkResult
+  disposeFork: void
+  disposeAllForks: void
+  disposeSnapshot: void
 }
 
 export type WorkerResultMessage = {
