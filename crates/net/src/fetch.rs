@@ -581,6 +581,14 @@ impl ImageInitiator {
     }
 }
 
+// https://w3c.github.io/webdriver-bidi/#network-events — an engine-internal copy of a fetch the page makes elsewhere is not reported
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Observation {
+    #[default]
+    Observed,
+    Internal,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DialRequest {
     pub policy: RequestPolicy,
@@ -628,6 +636,9 @@ pub struct DialRequest {
     // https://w3c.github.io/webdriver-bidi/#type-network-request-data
     #[serde(default)]
     pub initiator_type: Option<RequestInitiator>,
+    // https://w3c.github.io/webdriver-bidi/#network-events — an engine-internal copy of a fetch the page makes elsewhere
+    #[serde(default)]
+    pub observation: Observation,
     // https://www.w3.org/TR/mixed-content/#upgrade-algorithm — an imageset-initiated image request is not upgradeable.
     #[serde(default)]
     pub image_initiator: ImageInitiator,
@@ -649,6 +660,12 @@ enumerated::enumerated! {
         Fetch => "fetch",
         XmlHttpRequest => "xmlhttprequest",
         Beacon => "beacon",
+        // https://fetch.spec.whatwg.org/#concept-request-initiator-type
+        Script => "script",
+        Link => "link",
+        Img => "img",
+        Css => "css",
+        Iframe => "iframe",
     }
 }
 
@@ -730,6 +747,7 @@ impl DialRequest {
             cookie_header: None,
             origin_tainted: false,
             initiator_type: None,
+            observation: Observation::Observed,
             image_initiator: ImageInitiator::Standard,
             header_modifications: Vec::new(),
             required_csp: None,

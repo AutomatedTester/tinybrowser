@@ -67,6 +67,10 @@ pub(crate) trait HostClient: Send + Sync + 'static {
         false
     }
 
+    fn post(&self, assignment: RendererAssignmentId, call: ServiceCall) {
+        let _reply = self.call(assignment, call);
+    }
+
     fn start_dial(
         &self,
         assignment: RendererAssignmentId,
@@ -210,6 +214,16 @@ impl NetworkHost for HostServices {
 
     fn start_dial(&self, request: DialRequest, completion: DialCompletion) -> DialCancellation {
         self.client.start_dial(self.assignment, request, completion)
+    }
+
+    fn observe_local_response(&self, request: &DialRequest, outcome: &renderer::DialOutcome) {
+        self.client.post(
+            self.assignment,
+            network!(NetworkCall::LocalResponse(Box::new((
+                request.clone(),
+                outcome.clone()
+            )))),
+        );
     }
 
     fn dial_blocking(

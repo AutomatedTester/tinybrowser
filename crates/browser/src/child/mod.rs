@@ -270,6 +270,12 @@ impl HostClient for ProcessHostClient {
             .ok()
     }
 
+    fn post(&self, assignment: RendererAssignmentId, call: ServiceCall) {
+        let _id = self
+            .client
+            .call_with(BrowserCall { assignment, call }, Queue::Data, |_| {});
+    }
+
     fn start_dial(
         &self,
         assignment: RendererAssignmentId,

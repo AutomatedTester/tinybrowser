@@ -260,6 +260,24 @@ impl ContextEmulation {
             .offline(tab, &self.user_context)
     }
 
+    // https://w3c.github.io/webdriver-bidi/#update-request-headers
+    #[must_use]
+    pub(crate) fn extra_headers(&self, tab: Option<TabId>) -> Vec<(String, String)> {
+        self.config
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extra_headers(tab, &self.user_context)
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-cache-behavior
+    #[must_use]
+    pub(crate) fn cache_bypass(&self, tab: Option<TabId>) -> bool {
+        self.config
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .cache_bypass(tab)
+    }
+
     // https://w3c.github.io/webdriver-bidi/#get-download-behavior
     #[must_use]
     pub(crate) fn download_behavior(&self, tab: Option<TabId>) -> Option<DownloadBehavior> {
@@ -674,6 +692,33 @@ impl BrowserContext {
             .unwrap_or_else(PoisonError::into_inner)
             .store(target, update);
         true
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-network-setExtraHeaders
+    #[must_use]
+    pub(crate) fn store_extra_headers(
+        &self,
+        target: Target,
+        headers: Vec<(String, String)>,
+    ) -> bool {
+        if let Target::UserContext(context) = &target
+            && !self.has_user_context(context)
+        {
+            return false;
+        }
+        self.emulation
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .store_extra_headers(target, headers);
+        true
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-network-setCacheBehavior
+    pub(crate) fn store_cache_bypass(&self, target: Target, bypass: bool) {
+        self.emulation
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .store_cache_bypass(target, bypass);
     }
 
     // https://w3c.github.io/webdriver-bidi/#store-webdriver-configuration

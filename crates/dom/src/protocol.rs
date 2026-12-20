@@ -1511,6 +1511,11 @@ pub trait NetworkHost: Send + Sync + 'static {
 
     fn dial_read(&self, stream: StreamId) -> Result<Option<Vec<u8>>, DialFailure>;
 
+    // https://fetch.spec.whatwg.org/#concept-scheme-fetch — a data: URL is answered without the network; the host is told so automation can observe it
+    fn observe_local_response(&self, request: &DialRequest, outcome: &DialOutcome) {
+        let _ = (request, outcome);
+    }
+
     fn cancel_stream(&self, stream: StreamId);
 
     // https://xhr.spec.whatwg.org/#the-send(

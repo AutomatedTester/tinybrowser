@@ -2487,6 +2487,10 @@ impl Tab {
             self.navigation_failed = true;
             return false;
         };
+        if url.scheme() == "data" {
+            self.network
+                .observe_local_navigation(url.as_url(), &content_type, &body);
+        }
         let site = if self.popup_sandbox.origin_is_opaque() {
             Site::opaque(self.id)
         } else {

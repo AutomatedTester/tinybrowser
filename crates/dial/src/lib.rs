@@ -309,7 +309,8 @@ pub fn outbound_request<S: BuildHasher>(
         }
     }
     for (name, value) in &request.headers {
-        let encoded = isomorphic_encode(value).ok_or(DialFailure::Connect)?;
+        // https://w3c.github.io/webdriver-bidi/#create-a-headers-list — a header set by continueRequest is UTF-8 encoded
+        let encoded = isomorphic_encode(value).unwrap_or_else(|| value.as_bytes().to_vec());
         if net::cors::is_forbidden_request_header(name, &encoded) {
             continue;
         }

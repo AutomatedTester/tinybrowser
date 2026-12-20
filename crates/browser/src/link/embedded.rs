@@ -248,6 +248,10 @@ impl HostClient for EmbeddedClient {
         self.expose_gc
     }
 
+    fn post(&self, assignment: RendererAssignmentId, call: ServiceCall) {
+        let _id = self.inner.send_with(assignment, call, Box::new(|_| {}));
+    }
+
     fn start_dial(
         &self,
         assignment: RendererAssignmentId,

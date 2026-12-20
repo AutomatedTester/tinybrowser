@@ -337,6 +337,8 @@ pub(crate) struct RequestMeta {
     // https://w3c.github.io/webdriver-bidi/#type-network-request-data
     pub(crate) initiator_type: Option<net::RequestInitiator>,
     pub(crate) body_size: Option<u64>,
+    // https://w3c.github.io/webdriver-bidi/#type-network-BaseParameters
+    pub(crate) redirect_count: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -363,6 +365,8 @@ pub enum NetworkEvent {
         resource_type: ResourceType,
         initiator_type: Option<net::RequestInitiator>,
         body_size: Option<u64>,
+        // https://w3c.github.io/webdriver-bidi/#type-network-BaseParameters
+        redirect_count: u32,
         timestamp_ms: u64,
         is_blocked: bool,
         intercepts: Vec<InterceptId>,
@@ -379,6 +383,8 @@ pub enum NetworkEvent {
         resource_type: ResourceType,
         initiator_type: Option<net::RequestInitiator>,
         body_size: Option<u64>,
+        // https://w3c.github.io/webdriver-bidi/#type-network-BaseParameters
+        redirect_count: u32,
         status: u16,
         status_text: String,
         headers: Vec<(String, String)>,
@@ -400,6 +406,8 @@ pub enum NetworkEvent {
         resource_type: ResourceType,
         initiator_type: Option<net::RequestInitiator>,
         body_size: Option<u64>,
+        // https://w3c.github.io/webdriver-bidi/#type-network-BaseParameters
+        redirect_count: u32,
         status: u16,
         status_text: String,
         headers: Vec<(String, String)>,
@@ -422,6 +430,8 @@ pub enum NetworkEvent {
         resource_type: ResourceType,
         initiator_type: Option<net::RequestInitiator>,
         body_size: Option<u64>,
+        // https://w3c.github.io/webdriver-bidi/#type-network-BaseParameters
+        redirect_count: u32,
         status: u16,
         status_text: String,
         headers: Vec<(String, String)>,
@@ -442,6 +452,8 @@ pub enum NetworkEvent {
         resource_type: ResourceType,
         initiator_type: Option<net::RequestInitiator>,
         body_size: Option<u64>,
+        // https://w3c.github.io/webdriver-bidi/#type-network-BaseParameters
+        redirect_count: u32,
         error_text: String,
         timestamp_ms: u64,
     },
@@ -975,6 +987,7 @@ impl NetworkBroker {
             resource_type: meta.resource_type,
             initiator_type: meta.initiator_type,
             body_size: meta.body_size,
+            redirect_count: meta.redirect_count,
             timestamp_ms: now_millis(),
             is_blocked: false,
             intercepts: Vec::new(),
@@ -1032,6 +1045,7 @@ impl NetworkBroker {
             resource_type: meta.resource_type,
             initiator_type: meta.initiator_type,
             body_size: meta.body_size,
+            redirect_count: meta.redirect_count,
             timestamp_ms: now_millis(),
             is_blocked,
             intercepts: matching,
@@ -1091,6 +1105,7 @@ impl NetworkBroker {
             resource_type: req.resource_type,
             initiator_type: req.initiator_type,
             body_size: req.body_size,
+            redirect_count: req.redirect_count,
             status: resp.status,
             status_text: resp.status_text.clone(),
             headers: resp.headers.clone(),
@@ -1157,6 +1172,7 @@ impl NetworkBroker {
             resource_type: req.resource_type,
             initiator_type: req.initiator_type,
             body_size: req.body_size,
+            redirect_count: req.redirect_count,
             status: resp.status,
             status_text: resp.status_text.clone(),
             headers: resp.headers.clone(),
@@ -1275,6 +1291,7 @@ impl NetworkBroker {
                 resource_type: req.resource_type,
                 initiator_type: req.initiator_type,
                 body_size: req.body_size,
+                redirect_count: req.redirect_count,
                 status: resp.status,
                 status_text: resp.status_text.clone(),
                 headers: resp.headers.clone(),
@@ -1350,6 +1367,7 @@ impl NetworkBroker {
             resource_type: req.resource_type,
             initiator_type: req.initiator_type,
             body_size: req.body_size,
+            redirect_count: req.redirect_count,
             status: resp.status,
             status_text: resp.status_text.clone(),
             headers: resp.headers.clone(),
@@ -1373,6 +1391,7 @@ impl NetworkBroker {
             resource_type: req.resource_type,
             initiator_type: req.initiator_type,
             body_size: req.body_size,
+            redirect_count: req.redirect_count,
             error_text: error_text.to_owned(),
             timestamp_ms: now_millis(),
         });
@@ -1466,6 +1485,7 @@ mod tests {
             resource_type: ResourceType::Fetch,
             initiator_type: None,
             body_size: None,
+            redirect_count: 0,
         }
     }
 

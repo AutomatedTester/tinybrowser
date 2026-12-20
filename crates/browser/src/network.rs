@@ -743,6 +743,12 @@ impl TabNetworkHandle {
         if overrides.identity.is_none() {
             overrides.identity = self.emulation.identity();
         }
+        // https://w3c.github.io/webdriver-bidi/#update-request-headers
+        for header in self.emulation.extra_headers(self.tab_id) {
+            if let Ok(parsed) = net::RequestOverrides::parse_extra_headers(&[header]) {
+                overrides.extra_headers.extend(parsed);
+            }
+        }
         // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-emulated-language
         if let Some(locale) = self.emulation.locale(self.tab_id) {
             let base = overrides
@@ -830,6 +836,7 @@ impl TabNetworkHandle {
             resource_type: ResourceType::Document,
             initiator_type: None,
             body_size,
+            redirect_count: 0,
         })?;
         let Ok(probe) = self.build_nav_request(
             PreparedNavRequest {
@@ -904,7 +911,6 @@ impl TabNetworkHandle {
             NavIntercept::Synthetic(outcome) => return Ok(*outcome),
             NavIntercept::Request(prepared) => *prepared,
         };
-        let target_url = prepared.url.clone();
         let request_origin =
             source.map_or_else(url::Origin::new_opaque, |source| source.origin.clone());
         self.drive_navigation(NavAttempt {
@@ -915,7 +921,6 @@ impl TabNetworkHandle {
             permits,
             request_origin,
             dnr: preflight.dnr,
-            target_url,
             redacted,
             started,
         })
@@ -927,10 +932,17 @@ impl TabNetworkHandle {
         mut attempt: NavAttempt<'_>,
     ) -> Result<NavOutcome, DialFailure> {
         loop {
-            let request =
+            let mut request =
                 self.build_nav_request(attempt.prepared.clone(), attempt.source, attempt.deadline)?;
+            let observed = redirect_observer(&self.broker, attempt.request_meta.as_ref());
+            request.observe_redirect = observed.as_ref().map(|(observer, _)| Arc::clone(observer));
             let probe = request.clone();
-            let response = match self.dialer.agent().send(request).await {
+            let sent = self.dialer.agent().send(request).await;
+            settle_redirects(
+                &mut attempt.request_meta,
+                observed.as_ref().map(|(_, shared)| shared),
+            );
+            let response = match sent {
                 Ok(response) => response,
                 Err(error) => {
                     logging::trace!(
@@ -942,7 +954,7 @@ impl TabNetworkHandle {
                     let failure = dial_failure(&error);
                     if let Some(meta) = attempt.request_meta.as_ref() {
                         self.broker
-                            .fetch_error(meta, &attempt.target_url, &format!("{failure:?}"));
+                            .fetch_error(meta, &meta.url, &format!("{failure:?}"));
                     }
                     return Err(failure);
                 }
@@ -1368,6 +1380,50 @@ impl TabNetworkHandle {
         Ok(extension_outcome(request, served))
     }
 
+    // https://fetch.spec.whatwg.org/#concept-scheme-fetch
+    pub(crate) fn observe_local_response(&self, (request, outcome): &(DialRequest, DialOutcome)) {
+        if request.url.scheme() != "data" || !self.broker.is_active() {
+            return;
+        }
+        let Ok((Some(meta), _keepalive)) = self.begin_dial(request) else {
+            return;
+        };
+        let body = match &outcome.body {
+            ResponseBody::Bytes(bytes) => bytes.as_slice(),
+            _ => &[],
+        };
+        // https://fetch.spec.whatwg.org/#concept-scheme-fetch
+        let headers = [(
+            "Content-Type".to_owned(),
+            outcome.content_type.clone().unwrap_or_default(),
+        )];
+        self.emit_extension_response(&meta, &outcome.final_url, &headers, body);
+    }
+
+    // https://fetch.spec.whatwg.org/#concept-scheme-fetch
+    pub(crate) fn observe_local_navigation(&self, url: &Url, content_type: &str, body: &[u8]) {
+        if !self.broker.is_active() {
+            return;
+        }
+        let meta = RequestMeta {
+            request_id: self.broker.next_request_id(),
+            tab: self.tab_id(),
+            user_context: self.user_context.clone(),
+            frame: renderer::FrameId::MAIN,
+            is_navigation: true,
+            url: url.clone(),
+            method: Method::GET.as_str().to_owned(),
+            headers: Vec::new(),
+            cookies: Vec::new(),
+            resource_type: ResourceType::Document,
+            initiator_type: None,
+            body_size: None,
+            redirect_count: 0,
+        };
+        let headers = [("Content-Type".to_owned(), content_type.to_owned())];
+        self.emit_extension_response(&meta, url, &headers, body);
+    }
+
     fn emit_extension_response(
         &self,
         meta: &RequestMeta,
@@ -1470,22 +1526,25 @@ impl TabNetworkHandle {
         let tab = self.tab_id();
         let frame = request.frame.unwrap_or(renderer::FrameId::MAIN);
         let is_navigation = request.policy == renderer::RequestPolicy::FrameLoad;
-        let request_meta = self.broker.is_active().then(|| RequestMeta {
-            request_id: self.broker.next_request_id(),
-            tab,
-            user_context: self.user_context.clone(),
-            frame,
-            is_navigation,
-            url: request.url.clone(),
-            method: request.method.as_str().to_owned(),
-            headers: request.headers.clone(),
-            cookies: Vec::new(),
-            resource_type: resource_type_for(request.policy.kind()),
-            initiator_type: request.initiator_type,
-            body_size: request
-                .has_body()
-                .then(|| u64::try_from(request.body.len()).unwrap_or(u64::MAX)),
-        });
+        let request_meta = (self.broker.is_active()
+            && request.observation == net::Observation::Observed)
+            .then(|| RequestMeta {
+                request_id: self.broker.next_request_id(),
+                tab,
+                user_context: self.user_context.clone(),
+                frame,
+                is_navigation,
+                url: request.url.clone(),
+                method: request.method.as_str().to_owned(),
+                headers: request.headers.clone(),
+                cookies: Vec::new(),
+                resource_type: resource_type_for(request.policy.kind()),
+                initiator_type: request.initiator_type,
+                body_size: request
+                    .has_body()
+                    .then(|| u64::try_from(request.body.len()).unwrap_or(u64::MAX)),
+                redirect_count: 0,
+            });
         if let Some(ref meta) = request_meta {
             // https://w3c.github.io/webdriver-bidi/#clone-network-request-body
             self.broker
@@ -1562,6 +1621,16 @@ impl TabNetworkHandle {
     ) -> Result<DialOutcome, DialFailure> {
         let started = Instant::now();
         let (mut request_meta, _keepalive) = self.begin_dial(request)?;
+        // https://fetch.spec.whatwg.org/#concept-request-url — the fragment stays on the request for observers but never reaches the wire or the cache key
+        let unfragmented;
+        let request = if request.url.fragment().is_some() {
+            let mut stripped = request.clone();
+            stripped.url.set_fragment(None);
+            unfragmented = stripped;
+            &unfragmented
+        } else {
+            request
+        };
         let pending = AbortedDial {
             broker: Arc::clone(&self.broker),
             meta: request_meta.clone(),
@@ -1593,6 +1662,15 @@ impl TabNetworkHandle {
             if let Some(meta) = request_meta.as_mut() {
                 self.record_request_cookies(meta, &current, dial_initiator, started);
             }
+            if let Some(meta) = request_meta.as_ref()
+                && let Err(failure) =
+                    Box::pin(self.observed_preflight(meta, &current, dial_initiator, started)).await
+            {
+                self.broker.emit_before_request_unblocked(meta);
+                self.broker
+                    .fetch_error(meta, &meta.url, &format!("{failure:?}"));
+                return Err(failure);
+            }
             logging::trace!(
                 target: "browser::net",
                 "request start {:?} {}",
@@ -1606,7 +1684,11 @@ impl TabNetworkHandle {
                 DialIntercept::Synthetic(outcome) => return Ok(*outcome),
                 DialIntercept::Continue(modified) => modified,
             };
-            let effective = modified_request.map_or(*current, |next| *next);
+            let mut effective = modified_request.map_or(*current, |next| *next);
+            // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-cache-behavior
+            if self.emulation.cache_bypass(self.tab_id) {
+                effective.cache = net::RequestCache::NoStore;
+            }
             if let Some(meta) = request_meta.as_mut() {
                 meta.body_size = effective
                     .has_body()
@@ -1635,7 +1717,7 @@ impl TabNetworkHandle {
             initiator,
             owner,
             started,
-            request_meta,
+            mut request_meta,
             mut dnr,
         } = exchange;
         let admission = TabAdmission {
@@ -1651,16 +1733,12 @@ impl TabNetworkHandle {
         let mut credentials: Option<AuthCredentials> = None;
         loop {
             let current = retry.as_ref().unwrap_or(request);
-            let basic = credentials
-                .as_ref()
-                .map(|credentials| net::BasicCredentials {
-                    username: credentials.username.clone(),
-                    password: credentials.password.clone(),
-                });
+            let observed = redirect_observer(&self.broker, request_meta.as_ref());
             let options = dial::DialOptions {
                 overrides: self.current_overrides(),
-                credentials: basic,
+                credentials: credentials.as_ref().map(basic_credentials),
                 cors_exempt: self.extension_cors_exempt(&current.url, initiator.origin),
+                observe_redirect: observed.as_ref().map(|(observer, _)| Arc::clone(observer)),
             };
             let delivery = dial_delivery(current.delivery, &sink);
             let result = self
@@ -1674,6 +1752,10 @@ impl TabNetworkHandle {
                     delivery,
                 )
                 .await;
+            settle_redirects(
+                &mut request_meta,
+                observed.as_ref().map(|(_, shared)| shared),
+            );
             let result = match result {
                 Ok(dial::Dialed {
                     outcome,
@@ -1716,7 +1798,7 @@ impl TabNetworkHandle {
                 Err(failure) => {
                     if let Some(meta) = request_meta.as_ref() {
                         self.broker
-                            .fetch_error(meta, &current.url, &format!("{failure:?}"));
+                            .fetch_error(meta, &meta.url, &format!("{failure:?}"));
                     }
                     Err(failure)
                 }
@@ -1724,6 +1806,90 @@ impl TabNetworkHandle {
             trace_dial_result(current, started, result.as_ref());
             return result;
         }
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#network-events — the CORS-preflight fetch reports as its own request, before the request it guards
+    async fn observed_preflight(
+        &self,
+        meta: &RequestMeta,
+        request: &DialRequest,
+        initiator: dial::Initiator<'_>,
+        started: Instant,
+    ) -> Result<(), DialFailure> {
+        if !matches!(request.policy.cors().mode, net::cors::RequestMode::Cors)
+            || request.url.origin() == *initiator.origin
+        {
+            return Ok(());
+        }
+        let Ok(mut probe) = dial::outbound_request(
+            request,
+            initiator,
+            started + dial::PAGE_FETCH_TIMEOUT,
+            &HashMap::new(),
+        ) else {
+            return Ok(());
+        };
+        probe.overrides = self.current_overrides();
+        probe.owner = self.tab_id().map(TabId::get);
+        let preflight = Mutex::new(RequestMeta {
+            request_id: self.broker.next_request_id(),
+            method: Method::OPTIONS.as_str().to_owned(),
+            headers: Vec::new(),
+            cookies: Vec::new(),
+            initiator_type: None,
+            body_size: None,
+            redirect_count: 0,
+            ..meta.clone()
+        });
+        let preflight = Arc::new(preflight);
+        let decide_meta = Arc::clone(&preflight);
+        let decide_broker = Arc::clone(&self.broker);
+        let decide: net::PreflightDecider = Arc::new(move |url: &Url, headers| {
+            let meta = {
+                let mut meta = decide_meta
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                meta.url = url.clone();
+                meta.headers = headers;
+                meta.clone()
+            };
+            let broker = Arc::clone(&decide_broker);
+            Box::pin(async move { preflight_decision(&broker, &meta).await })
+        });
+        let current = Arc::clone(&preflight);
+        let broker = Arc::clone(&self.broker);
+        let observe = Arc::new(move |event: &net::PreflightEvent| {
+            let meta = current
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match event {
+                net::PreflightEvent::Response {
+                    status,
+                    status_text,
+                    headers,
+                } => {
+                    let response = ResponseMeta {
+                        url: meta.url.clone(),
+                        status: *status,
+                        status_text: status_text.clone(),
+                        mime_type: mime_from_headers(headers),
+                        headers: headers.clone(),
+                        from_cache: false,
+                    };
+                    broker.emit_response_started_unblocked(&meta, &response);
+                    broker.response_completed(&meta, &response, 0);
+                }
+                net::PreflightEvent::Failed => {
+                    broker.fetch_error(&meta, &meta.url, "net::ERR_FAILED");
+                }
+            }
+        });
+        probe.observe_preflight = Some(net::PreflightObserver { decide, observe });
+        self.dialer
+            .agent()
+            .preflight(&probe)
+            .await
+            .map_err(|error| dial_failure(&error))
     }
 
     // https://w3c.github.io/webdriver-bidi/#get-the-request-data
@@ -1854,7 +2020,7 @@ impl TabNetworkHandle {
         );
         let mime = mime_from_headers(&outcome.headers);
         let resp_meta = ResponseMeta {
-            url: outcome.final_url.clone(),
+            url: with_request_fragment(&outcome.final_url, &meta.url),
             status: outcome.status,
             status_text: outcome.status_text.clone(),
             headers: outcome.headers.clone(),
@@ -1892,7 +2058,7 @@ impl TabNetworkHandle {
                     outcome.headers = hdrs;
                 }
                 let updated = ResponseMeta {
-                    url: outcome.final_url.clone(),
+                    url: with_request_fragment(&outcome.final_url, &meta.url),
                     status: outcome.status,
                     status_text: outcome.status_text.clone(),
                     headers: outcome.headers.clone(),
@@ -2603,7 +2769,6 @@ struct NavAttempt<'a> {
     permits: tokio::sync::OwnedSemaphorePermit,
     request_origin: url::Origin,
     dnr: DnrPreflight,
-    target_url: Url,
     redacted: String,
     started: Instant,
 }
@@ -2820,6 +2985,87 @@ struct SyntheticResponse {
     headers: Vec<(String, String)>,
     body: Vec<u8>,
     emit_started: bool,
+}
+
+#[must_use]
+// https://fetch.spec.whatwg.org/#main-fetch — a response URL without a fragment takes the request's
+fn with_request_fragment(response: &Url, request: &Url) -> Url {
+    let mut url = response.clone();
+    if url.fragment().is_none() {
+        url.set_fragment(request.fragment());
+    }
+    url
+}
+
+// https://w3c.github.io/webdriver-bidi/#network-events — a followed redirect completes the hop that answered it and starts the next one under the same request id
+// https://w3c.github.io/webdriver-bidi/#network-intercepts
+async fn preflight_decision(broker: &NetworkBroker, meta: &RequestMeta) -> net::PreflightDecision {
+    match broker.before_request_sent(meta).await {
+        BeforeRequestAction::Proceed | BeforeRequestAction::Continue { .. } => {
+            net::PreflightDecision::Send
+        }
+        BeforeRequestAction::ProvideResponse {
+            status,
+            reason_phrase,
+            headers,
+            body: _,
+        } => net::PreflightDecision::Respond {
+            status,
+            reason_phrase,
+            headers,
+        },
+        BeforeRequestAction::Fail => {
+            broker.fetch_error(meta, &meta.url, "net::ERR_FAILED");
+            net::PreflightDecision::Fail
+        }
+    }
+}
+
+fn basic_credentials(credentials: &AuthCredentials) -> net::BasicCredentials {
+    net::BasicCredentials {
+        username: credentials.username.clone(),
+        password: credentials.password.clone(),
+    }
+}
+
+fn redirect_observer(
+    broker: &Arc<NetworkBroker>,
+    meta: Option<&RequestMeta>,
+) -> Option<(net::RedirectObserver, Arc<Mutex<RequestMeta>>)> {
+    let shared = Arc::new(Mutex::new(meta?.clone()));
+    let broker = Arc::clone(broker);
+    let current = Arc::clone(&shared);
+    let observer: net::RedirectObserver = Arc::new(move |hop: &net::RedirectHop<'_>| {
+        let mut meta = current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let response = ResponseMeta {
+            url: hop.url.clone(),
+            status: hop.status,
+            status_text: hop.status_text.to_owned(),
+            mime_type: mime_from_headers(&hop.headers),
+            headers: hop.headers.clone(),
+            from_cache: false,
+        };
+        broker.emit_response_started_unblocked(&meta, &response);
+        broker.response_completed(&meta, &response, 0);
+        meta.url = hop.next.clone();
+        hop.next_method.as_str().clone_into(&mut meta.method);
+        meta.redirect_count = hop.redirect_count + 1;
+        broker.emit_before_request_unblocked(&meta);
+    });
+    Some((observer, shared))
+}
+
+fn settle_redirects(meta: &mut Option<RequestMeta>, shared: Option<&Arc<Mutex<RequestMeta>>>) {
+    if let Some(shared) = shared {
+        *meta = Some(
+            shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+        );
+    }
 }
 
 #[must_use]
@@ -3912,19 +4158,16 @@ mod tests {
         let initiator = Url::parse("http://a.test/page").expect("page URL").origin();
         let mut request = dial(RequestPolicy::ClassicScript { crossorigin: None }, url);
         request.frame = Some(frame);
-        harness
-            .context
-            .tab_handle()
-            .with_tab(TabId::new(1))
-            .dial_request(
-                &request,
-                &initiator,
-                net::AddressSpace::Local,
-                RendererAssignmentId::new(1),
-                None,
-                None,
-            )
-            .await
+        let handle = harness.context.tab_handle().with_tab(TabId::new(1));
+        Box::pin(handle.dial_request(
+            &request,
+            &initiator,
+            net::AddressSpace::Local,
+            RendererAssignmentId::new(1),
+            None,
+            None,
+        ))
+        .await
     }
 
     #[test]

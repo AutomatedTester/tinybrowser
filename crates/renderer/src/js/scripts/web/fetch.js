@@ -1225,10 +1225,7 @@ globalThis.fetch = function(input, init) {
         keepaliveReserved = 0;
       }
     };
-    // https://fetch.spec.whatwg.org/#concept-request-url
-    const hash = url.indexOf('#');
-    const networkUrl = hash === -1 ? url : url.slice(0, hash);
-    requestID = __tbQueuePageRequest(networkUrl, method, body, headers, {
+    requestID = __tbQueuePageRequest(url, method, body, headers, {
       mode,
       credentials,
       redirect,

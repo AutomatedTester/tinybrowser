@@ -496,6 +496,73 @@ impl Agent {
         prepare_credentials(dial, url, cross_origin, credentials, headers)
     }
 
+    fn forget_preflight(&self, key: &crate::cors::PreflightKey) {
+        self.preflight_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear(key);
+    }
+
+    // https://fetch.spec.whatwg.org/#cors-preflight-fetch
+    async fn preflight_answer(
+        &self,
+        dial: &Dial<'_>,
+        wire: &Url,
+        preflight: HeaderMap,
+        budget: HopBudget,
+    ) -> Result<(u16, String, HeaderMap), NetError> {
+        let decision = match dial.observe_preflight {
+            Some(observer) => (observer.decide)(wire, header_pairs(&preflight)).await,
+            None => PreflightDecision::Send,
+        };
+        match decision {
+            PreflightDecision::Send => {}
+            // https://w3c.github.io/webdriver-bidi/#command-network-provideResponse
+            PreflightDecision::Respond {
+                status,
+                reason_phrase,
+                headers,
+            } => {
+                let mut answer = HeaderMap::new();
+                for (name, value) in headers {
+                    let name = HeaderName::from_bytes(name.as_bytes())
+                        .map_err(|_| NetError::RejectedRequest)?;
+                    let value = HeaderValue::from_bytes(value.as_bytes())
+                        .map_err(|_| NetError::RejectedRequest)?;
+                    answer.append_header(name, value);
+                }
+                return Ok((status, reason_phrase, answer));
+            }
+            PreflightDecision::Fail => return Err(NetError::RejectedRequest),
+        }
+        let response = self
+            .transport
+            .exchange(
+                WireRequest {
+                    method: Method::OPTIONS,
+                    url: wire.clone(),
+                    headers: preflight,
+                    body: None,
+                    initiator_space: dial.initiator_space,
+                    destination: dial.destination,
+                    owner: dial.owner,
+                },
+                budget,
+            )
+            .await
+            .inspect_err(|_| {
+                if let Some(observer) = dial.observe_preflight {
+                    (observer.observe)(&PreflightEvent::Failed);
+                }
+            })?;
+        drop(response.body);
+        Ok((
+            response.status,
+            reason_phrase(response.status, response.http2),
+            response.headers,
+        ))
+    }
+
     // https://fetch.spec.whatwg.org/#cors-preflight-fetch
     async fn cors_preflight(
         &self,
@@ -544,35 +611,22 @@ impl Agent {
             header::USER_AGENT,
             dial.identity.user_agent().header().clone(),
         );
-        let preflight_response = match self
-            .transport
-            .exchange(
-                WireRequest {
-                    method: Method::OPTIONS,
-                    url: wire.clone(),
-                    headers: preflight,
-                    body: None,
-                    initiator_space: dial.initiator_space,
-                    destination: dial.destination,
-                    owner: dial.owner,
-                },
-                budget,
-            )
-            .await
-        {
-            Ok(response) => response,
-            Err(error) => {
-                // https://fetch.spec.whatwg.org/#main-fetch
-                self.preflight_cache
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clear(&key);
-                return Err(error);
-            }
-        };
-        let status = preflight_response.status;
-        let preflight_headers = preflight_response.headers;
-        drop(preflight_response.body);
+        let (status, status_text, preflight_headers) =
+            match self.preflight_answer(dial, wire, preflight, budget).await {
+                Ok(answer) => answer,
+                Err(error) => {
+                    // https://fetch.spec.whatwg.org/#main-fetch
+                    self.forget_preflight(&key);
+                    return Err(error);
+                }
+            };
+        if let Some(observer) = dial.observe_preflight {
+            (observer.observe)(&PreflightEvent::Response {
+                status,
+                status_text,
+                headers: header_pairs(&preflight_headers),
+            });
+        }
         let Some(grant) = crate::cors::PreflightGrant::parse(
             status,
             &preflight_headers,
@@ -582,10 +636,7 @@ impl Agent {
             &unsafe_names,
         ) else {
             // https://fetch.spec.whatwg.org/#main-fetch
-            self.preflight_cache
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clear(&key);
+            self.forget_preflight(&key);
             return Err(NetError::RejectedRequest);
         };
         self.preflight_cache
@@ -593,6 +644,45 @@ impl Agent {
             .unwrap_or_else(PoisonError::into_inner)
             .store(key, grant, now);
         Ok(())
+    }
+
+    // https://fetch.spec.whatwg.org/#cors-preflight-fetch — run the request's preflight on its own, so an observer sees it before the request; a granted preflight is cached and the request then reuses it
+    pub async fn preflight(&self, request: &Request) -> Result<(), NetError> {
+        if !matches!(request.url.scheme(), "http" | "https") {
+            return Ok(());
+        }
+        let identity = request.overrides.selected_identity(&self.identity);
+        let empty_body = request.body.as_ref().is_none_or(Vec::is_empty);
+        let mut hop = hop(
+            request.method.clone(),
+            request.headers.clone(),
+            None,
+            request.referrer_policy,
+            request.cookie_header.clone(),
+        );
+        layer_initial_headers(identity, request, &mut hop, empty_body)?;
+        let dial = Dial {
+            cors: &request.cors,
+            identity,
+            destination: request.destination,
+            initiator_space: request.initiator_space,
+            initiator: request.initiator.as_ref(),
+            on_redirect: None,
+            observe_preflight: request.observe_preflight.as_ref(),
+            same_site_cookie_policy: request.same_site_cookie_policy,
+            partition_key: request.partition_key.as_deref(),
+            owner: request.owner,
+            cors_exempt: request.cors_exempt,
+        };
+        apply_tainting(&dial, &request.url, &mut hop)?;
+        let wire = wire_url(&request.url);
+        let mut headers = hop.headers.clone();
+        let mut budget = self.call_budget();
+        if let Some(deadline) = request.deadline {
+            budget.tighten_global(deadline);
+        }
+        self.apply_cors_request(&dial, &hop, &wire, &mut headers, budget.start_hop())
+            .await
     }
 
     // https://w3c.github.io/webdriver-bidi/#type-network-RequestData
@@ -615,6 +705,7 @@ impl Agent {
             initiator_space: request.initiator_space,
             initiator: request.initiator.as_ref(),
             on_redirect: None,
+            observe_preflight: None,
             same_site_cookie_policy: request.same_site_cookie_policy,
             partition_key: request.partition_key.as_deref(),
             owner: request.owner,
@@ -726,6 +817,22 @@ impl Agent {
         Ok((hop, fetch_site, fetch_metadata, determined))
     }
 
+    fn dial_for<'a>(&'a self, request: &'a Request) -> Dial<'a> {
+        Dial {
+            cors: &request.cors,
+            identity: request.overrides.selected_identity(&self.identity),
+            destination: request.destination,
+            initiator_space: request.initiator_space,
+            initiator: request.initiator.as_ref(),
+            on_redirect: request.on_redirect.as_ref(),
+            observe_preflight: request.observe_preflight.as_ref(),
+            same_site_cookie_policy: request.same_site_cookie_policy,
+            partition_key: request.partition_key.as_deref(),
+            owner: request.owner,
+            cors_exempt: request.cors_exempt,
+        }
+    }
+
     // https://fetch.spec.whatwg.org/#http-redirect-fetch
     pub async fn send(&self, mut request: Request) -> Result<Response, NetError> {
         if !matches!(request.url.scheme(), "http" | "https") {
@@ -733,20 +840,10 @@ impl Agent {
         }
         let (mut hop, mut fetch_site, fetch_metadata, mut determined) =
             self.start_hop(&mut request)?;
-        let identity = request.overrides.selected_identity(&self.identity);
-        let dial = Dial {
-            cors: &request.cors,
-            identity,
-            destination: request.destination,
-            initiator_space: request.initiator_space,
-            initiator: request.initiator.as_ref(),
-            on_redirect: request.on_redirect.as_ref(),
-            same_site_cookie_policy: request.same_site_cookie_policy,
-            partition_key: request.partition_key.as_deref(),
-            owner: request.owner,
-            cors_exempt: request.cors_exempt,
-        };
-        let mut url = request.url;
+        // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch — prompted credentials belong to the hop that challenged, never to a later redirect
+        let mut credentials = request.credentials.take();
+        let dial = self.dial_for(&request);
+        let mut url = request.url.clone();
         // https://fetch.spec.whatwg.org/#main-fetch — CSP report-uri sends no-cors with redirect mode "error" and refuses 3xx on response, matching Chromium
         let mut referrer;
         let mut referrer_policy = request.referrer_policy;
@@ -758,8 +855,6 @@ impl Agent {
         if let Some(deadline) = request.deadline {
             budget.tighten_global(deadline);
         }
-        // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch — prompted credentials belong to the hop that challenged, never to a later redirect
-        let mut credentials = request.credentials;
         let mut upgraded_redirect: Option<Url> = None;
 
         loop {
@@ -790,6 +885,8 @@ impl Agent {
                     .get_all("referrer-policy")
                     .filter_map(|value| std::str::from_utf8(value).ok()),
             );
+            let observed = (request.observe_redirect.as_ref())
+                .map(|observer| (observer, redirect_snapshot(&response)));
             let mut next =
                 match classify_response(&self.preflight_cache, response, &url, &dial, &hop)? {
                     HopOutcome::Final(mut response) => {
@@ -817,6 +914,17 @@ impl Agent {
             }
             cross_site_redirect |= !cookies::schemeful_same_site(&url, &next);
             apply_redirect_policy(hop_status, &url, &next, &mut hop);
+            if let Some((observer, (status_text, headers))) = observed {
+                observer(&RedirectHop {
+                    url: &url,
+                    status: hop_status,
+                    status_text: &status_text,
+                    headers,
+                    next: &next,
+                    next_method: &hop.method,
+                    redirect_count: followed,
+                });
+            }
             fetch_site = FetchSite::widen(fetch_site, request.initiator.as_ref(), &next);
             fetch_metadata.append(&mut hop.headers, &next, fetch_site);
             // https://fetch.spec.whatwg.org/#main-fetch — CSP report-uri sends no-cors with redirect mode "error" and refuses 3xx on response, matching Chromium
@@ -965,6 +1073,62 @@ pub enum RedirectDecision {
 }
 
 pub type RedirectGate = Arc<dyn Fn(&Url, u32, u16) -> RedirectDecision + Send + Sync>;
+
+// https://w3c.github.io/webdriver-bidi/#network-events — each followed redirect hop ends one request/response pair and starts the next
+#[derive(Debug)]
+pub struct RedirectHop<'a> {
+    pub url: &'a Url,
+    pub status: u16,
+    pub status_text: &'a str,
+    pub headers: Vec<(String, String)>,
+    pub next: &'a Url,
+    pub next_method: &'a Method,
+    pub redirect_count: u32,
+}
+
+pub type RedirectObserver = Arc<dyn Fn(&RedirectHop<'_>) + Send + Sync>;
+
+// https://w3c.github.io/webdriver-bidi/#network-events — a CORS-preflight fetch is a request of its own
+#[derive(Debug)]
+pub enum PreflightEvent {
+    Response {
+        status: u16,
+        status_text: String,
+        headers: Vec<(String, String)>,
+    },
+    Failed,
+}
+
+// https://w3c.github.io/webdriver-bidi/#network-intercepts — an intercepted preflight can be answered or failed without reaching the network
+#[derive(Debug)]
+pub enum PreflightDecision {
+    Send,
+    Respond {
+        status: u16,
+        reason_phrase: String,
+        headers: Vec<(String, String)>,
+    },
+    Fail,
+}
+
+pub type PreflightDecider = Arc<
+    dyn Fn(&Url, Vec<(String, String)>) -> Pin<Box<dyn Future<Output = PreflightDecision> + Send>>
+        + Send
+        + Sync,
+>;
+
+#[derive(Clone)]
+pub struct PreflightObserver {
+    pub decide: PreflightDecider,
+    pub observe: Arc<dyn Fn(&PreflightEvent) + Send + Sync>,
+}
+
+fn header_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(name, value)| (name.to_owned(), crate::isomorphic_decode(value)))
+        .collect()
+}
 
 // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
 fn layer_initial_headers(
@@ -1116,6 +1280,10 @@ pub struct Request {
     pub deadline: Option<Instant>,
     pub cors: crate::cors::CorsSettings,
     pub on_redirect: Option<RedirectGate>,
+    // https://w3c.github.io/webdriver-bidi/#network-events
+    pub observe_redirect: Option<RedirectObserver>,
+    // https://w3c.github.io/webdriver-bidi/#network-events
+    pub observe_preflight: Option<PreflightObserver>,
     // https://fetch.spec.whatwg.org/#concept-request-referrer
     pub referrer: Referrer,
     pub referrer_policy: ReferrerPolicy,
@@ -1146,6 +1314,8 @@ impl std::fmt::Debug for Request {
             .field("deadline", &self.deadline)
             .field("cors", &self.cors)
             .field("on_redirect", &self.on_redirect.is_some())
+            .field("observe_redirect", &self.observe_redirect.is_some())
+            .field("observe_preflight", &self.observe_preflight.is_some())
             .field("referrer", &self.referrer)
             .field("referrer_policy", &self.referrer_policy)
             .field("same_site_cookie_policy", &self.same_site_cookie_policy)
@@ -1179,6 +1349,8 @@ impl Request {
             deadline: None,
             cors,
             on_redirect: None,
+            observe_redirect: None,
+            observe_preflight: None,
             referrer: Referrer::NoReferrer,
             referrer_policy: ReferrerPolicy::default(),
             same_site_cookie_policy: SameSiteCookiePolicy::All,
@@ -1397,6 +1569,7 @@ struct Dial<'a> {
     initiator_space: crate::AddressSpace,
     initiator: Option<&'a url::Origin>,
     on_redirect: Option<&'a RedirectGate>,
+    observe_preflight: Option<&'a PreflightObserver>,
     same_site_cookie_policy: SameSiteCookiePolicy,
     partition_key: Option<&'a str>,
     owner: Option<u64>,
@@ -1649,6 +1822,10 @@ fn classify_response(
 fn reason_phrase(status: u16, http2: bool) -> String {
     if http2 {
         return String::new();
+    }
+    // https://www.rfc-editor.org/rfc/rfc9110#name-203-non-authoritative-infor
+    if status == 203 {
+        return "Non-Authoritative Information".to_owned();
     }
     http::StatusCode::from_u16(status)
         .ok()
@@ -1975,6 +2152,17 @@ impl Response {
     pub async fn into_body(self) -> Body {
         Body::decoded(self.body, &self.content_encoding).await
     }
+}
+
+fn redirect_snapshot(response: &Response) -> (String, Vec<(String, String)>) {
+    (
+        response.status_text.clone(),
+        response
+            .internal_headers()
+            .iter()
+            .map(|(name, value)| (name.to_owned(), crate::isomorphic_decode(value)))
+            .collect(),
+    )
 }
 
 #[cfg(test)]

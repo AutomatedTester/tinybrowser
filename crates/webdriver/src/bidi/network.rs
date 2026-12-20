@@ -23,8 +23,7 @@ use bidi_protocol::network::{
 use bidi_protocol::{EmptyResult, ErrorCode, JsUint, NonEmpty};
 use browser::{
     AuthAction, AuthCredentials, FrameId, InterceptDecision, InterceptId, InterceptPhase,
-    InterceptResolveError, InterceptScope, NetworkRequestId, TabHandle, TabId, UrlPattern,
-    UserContextId,
+    InterceptResolveError, InterceptScope, NetworkRequestId, TabHandle, TabId, Target, UrlPattern,
 };
 
 use crate::bidi::browsing_context::{resolve_context, resolve_user_contexts};
@@ -465,6 +464,18 @@ pub(crate) fn continue_request(
         .as_ref()
         .map(|headers| parse_bidi_headers(headers))
         .transpose()?;
+    if let Some(headers) = &headers {
+        validate_headers(headers)?;
+    }
+    let headers = headers.map(combine_headers);
+    // https://fetch.spec.whatwg.org/#concept-method
+    if let Some(method) = &params.method
+        && !is_valid_header_name(method)
+    {
+        return Err(BidiError::invalid_argument(format!(
+            "invalid method: {method}"
+        )));
+    }
     let body = params.body.as_ref().map(decode_bytes_value).transpose()?;
     let cookie_header = match &params.cookies {
         Some(cookies) => Some(parse_cookie_headers(cookies)?),
@@ -622,37 +633,38 @@ pub(crate) fn set_cache_behavior(
     state: &Arc<BidiState>,
     params: SetCacheBehaviorParameters,
 ) -> BidiResult<EmptyResult> {
-    let disabled = match params.cache_behavior {
+    let bypass = match params.cache_behavior {
         SetCacheBehaviorParametersCacheBehavior::Default => false,
         SetCacheBehaviorParametersCacheBehavior::Bypass => true,
     };
-    if let Some(contexts) = params.contexts {
-        for context in contexts.as_slice() {
-            let raw = &context.0;
-            let Some((tab_id, frame)) = parse_context_id(raw) else {
-                return Err(BidiError::no_such_frame(raw.as_str()));
-            };
-            if frame != FrameId::MAIN {
-                return Err(BidiError::invalid_argument(
-                    "cacheBehavior context must be top-level",
-                ));
-            }
-            let tab = state
-                .browser
-                .tab(tab_id)
-                .map_err(|_| BidiError::no_such_frame(raw.as_str()))?;
-            let _ = state
-                .browser
-                .set_cache_disabled(tab.user_context(), disabled);
-        }
-    } else {
-        for uc in state
+    let Some(contexts) = params.contexts else {
+        state
             .browser
-            .user_contexts()
-            .unwrap_or_else(|_| vec![UserContextId::default_context()])
-        {
-            let _ = state.browser.set_cache_disabled(&uc, disabled);
+            .store_cache_bypass(Target::Global, bypass)
+            .map_err(|error| BidiError::unknown_error(error.to_string()))?;
+        return Ok(EmptyResult::default());
+    };
+    let mut tabs = Vec::with_capacity(contexts.as_slice().len());
+    for context in contexts.as_slice() {
+        let raw = &context.0;
+        let Some((tab_id, frame)) = parse_context_id(raw) else {
+            return Err(BidiError::no_such_frame(raw.as_str()));
+        };
+        if state.browser.tab(tab_id).is_err() {
+            return Err(BidiError::no_such_frame(raw.as_str()));
         }
+        if frame != FrameId::MAIN {
+            return Err(BidiError::invalid_argument(
+                "cacheBehavior context must be top-level",
+            ));
+        }
+        tabs.push(tab_id);
+    }
+    for tab in tabs {
+        state
+            .browser
+            .store_cache_bypass(Target::Tab(tab), bypass)
+            .map_err(|error| BidiError::unknown_error(error.to_string()))?;
     }
     Ok(EmptyResult::default())
 }
@@ -693,6 +705,41 @@ fn is_valid_header_value(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte == b'\t' || (byte >= 0x20 && byte != 0x7f))
+}
+
+// https://fetch.spec.whatwg.org/#concept-header-list-combine
+fn combine_headers(headers: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut combined: Vec<(String, String)> = Vec::with_capacity(headers.len());
+    for (name, value) in headers {
+        match combined
+            .iter_mut()
+            .find(|(existing, _)| existing.eq_ignore_ascii_case(&name))
+        {
+            Some(entry) => {
+                entry.1.push_str(", ");
+                entry.1.push_str(&value);
+            }
+            None => combined.push((name, value)),
+        }
+    }
+    combined
+}
+
+// https://w3c.github.io/webdriver-bidi/#create-a-headers-list
+fn validate_headers(headers: &[(String, String)]) -> Result<(), BidiError> {
+    for (name, value) in headers {
+        if !is_valid_header_name(name) {
+            return Err(BidiError::invalid_argument(format!(
+                "invalid header name: {name}"
+            )));
+        }
+        if !is_valid_header_value(value) {
+            return Err(BidiError::invalid_argument(format!(
+                "invalid header value for {name}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 async fn resolve_optional_scope(
@@ -755,28 +802,25 @@ pub(crate) async fn set_extra_headers(
     params: SetExtraHeadersParameters,
 ) -> BidiResult<EmptyResult> {
     let headers = parse_bidi_headers(&params.headers)?;
-    for (name, value) in &headers {
-        if !is_valid_header_name(name) {
-            return Err(BidiError::invalid_argument(format!(
-                "invalid header name: {name}"
-            )));
-        }
-        if !is_valid_header_value(value) {
-            return Err(BidiError::invalid_argument(format!(
-                "invalid header value for {name}"
-            )));
-        }
-    }
-    let (_scope, tabs) = resolve_optional_scope(
+    validate_headers(&headers)?;
+    let (scope, _tabs) = resolve_optional_scope(
         state,
         params.contexts.as_ref(),
         params.user_contexts.as_ref(),
     )
     .await?;
-    for tab in tabs {
-        tab.set_extra_headers(headers.clone())
-            .await
-            .map_err(|err| BidiError::invalid_argument(err.to_string()))?;
+    let targets: Vec<Target> = match scope {
+        CollectorScope::Global => vec![Target::Global],
+        CollectorScope::UserContexts(user_contexts) => {
+            user_contexts.into_iter().map(Target::UserContext).collect()
+        }
+        CollectorScope::Contexts(tabs) => tabs.into_iter().map(Target::Tab).collect(),
+    };
+    for target in targets {
+        state
+            .browser
+            .store_extra_headers(target, headers.clone())
+            .map_err(|error| BidiError::unknown_error(error.to_string()))?;
     }
     Ok(EmptyResult::default())
 }

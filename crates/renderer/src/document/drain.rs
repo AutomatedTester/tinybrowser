@@ -177,29 +177,31 @@ impl Document {
                     {
                         drop(delay);
                         let final_url = dial.req.url.clone();
+                        let outcome = crate::protocol::DialOutcome {
+                            status: 200,
+                            status_text: "OK".to_owned(),
+                            final_url,
+                            final_method: net::Method::GET,
+                            content_type: Some(content_type.clone()),
+                            // https://fetch.spec.whatwg.org/#concept-scheme-fetch
+                            headers: vec![("content-type".to_owned(), content_type)],
+                            body: crate::protocol::ResponseBody::Bytes(body),
+                            response_type: net::cors::ResponseType::Basic,
+                            crossed_origin: false,
+                            redirect_count: 0,
+                            cookies_stored: false,
+                            referrer: None,
+                            address_space: net::AddressSpace::Public,
+                            upgraded_redirect: None,
+                        };
+                        self.services.observe_local_response(&dial.req, &outcome);
                         self.finish_dial(super::CompletedDial {
                             context: dial.context,
                             req: dial.req,
                             started: dial.started,
                             ancestors: dial.ancestors,
                             integrity: dial.integrity,
-                            outcome: crate::protocol::DialOutcome {
-                                status: 200,
-                                status_text: "OK".to_owned(),
-                                final_url,
-                                final_method: net::Method::GET,
-                                content_type: Some(content_type.clone()),
-                                // https://fetch.spec.whatwg.org/#concept-scheme-fetch
-                                headers: vec![("content-type".to_owned(), content_type)],
-                                body: crate::protocol::ResponseBody::Bytes(body),
-                                response_type: net::cors::ResponseType::Basic,
-                                crossed_origin: false,
-                                redirect_count: 0,
-                                cookies_stored: false,
-                                referrer: None,
-                                address_space: net::AddressSpace::Public,
-                                upgraded_redirect: None,
-                            },
+                            outcome,
                         });
                     } else {
                         drop(delay);

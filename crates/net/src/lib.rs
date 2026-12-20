@@ -20,9 +20,9 @@ mod wildcard;
 pub mod wire_bytes;
 
 pub use client::{
-    Agent, AgentOptions, BasicCredentials, Body, RedirectDecision,
-    RedirectGate as RequestRedirectGate, Request, RequestOverrides, Response,
-    redirect_to_bodyless_get,
+    Agent, AgentOptions, BasicCredentials, Body, PreflightDecider, PreflightDecision,
+    PreflightEvent, PreflightObserver, RedirectDecision, RedirectGate as RequestRedirectGate,
+    RedirectHop, RedirectObserver, Request, RequestOverrides, Response, redirect_to_bodyless_get,
 };
 #[cfg(feature = "native")]
 pub use client::{NativeOptions, native_transport};
@@ -42,9 +42,9 @@ pub use error::{NetError, TimeoutKind, TransportError};
 pub use fetch::{
     AddressSpace, BodyDelivery, CorsMode, CorsRequest, Destination, DialFailure, DialKind,
     DialOutcome, DialRequest, FrameId, HeaderModification, HeaderModificationOperation,
-    ImageInitiator, MAX_RESPONSE_BODY_BYTES, Navigation, ReferrerRequest, RequestCache,
-    RequestInitiator, RequestPolicy, RequestTimeout, ResponseBody, SandboxFlag, SandboxFlags,
-    SerializedOrigin, StreamId, classify_ip, cross_origin_credentials,
+    ImageInitiator, MAX_RESPONSE_BODY_BYTES, Navigation, Observation, ReferrerRequest,
+    RequestCache, RequestInitiator, RequestPolicy, RequestTimeout, ResponseBody, SandboxFlag,
+    SandboxFlags, SerializedOrigin, StreamId, classify_ip, cross_origin_credentials,
 };
 pub use identity::{
     Brand, CHROME_FULL_VERSION, ClientHints, Identity, IdentitySpec, InvalidIdentity, LanguageTag,

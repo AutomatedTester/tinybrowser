@@ -265,8 +265,16 @@ impl QueuedDial {
         url: &Url,
         initiator: &url::Origin,
     ) -> Self {
+        let mut req = crate::protocol::DialRequest::new(policy, url, initiator);
+        // https://fetch.spec.whatwg.org/#concept-request-initiator-type
+        if matches!(
+            context,
+            DialContext::ClassicScript { .. } | DialContext::ModuleScript { .. }
+        ) {
+            req.initiator_type = Some(net::RequestInitiator::Script);
+        }
         Self {
-            req: crate::protocol::DialRequest::new(policy, url, initiator),
+            req,
             context,
             started: std::time::Instant::now(),
             ancestors: Vec::new(),
@@ -1595,6 +1603,10 @@ impl Document {
         // https://w3c.github.io/hr-time/#dfn-time-origin
         self.begin_navigation();
         req.delivery = crate::protocol::BodyDelivery::Buffer;
+        // https://fetch.spec.whatwg.org/#concept-request-initiator-type
+        if embedder.is_some() {
+            req.initiator_type = Some(net::RequestInitiator::Iframe);
+        }
         self.dials.cancel_frame_loads();
         self.initial_blank = false;
         self.queue_dial(QueuedDial {
@@ -6071,11 +6083,41 @@ impl Document {
                 &self.dial_initiator(),
             );
             self.blitz_requests.insert(fetch.id, request);
+            dial.req.initiator_type = self.blitz_initiator_type(incoming.kind, element);
+            // https://w3c.github.io/webdriver-bidi/#network-events — Blitz's own copy of an iframe document fetch; the iframe's navigation is the request the page makes
+            if matches!(incoming.kind, blitz_traits::net::RequestKind::Other) {
+                dial.req.observation = net::Observation::Internal;
+            }
             dial.req.image_initiator = image_initiator;
             dial.req.referrer = referrer;
             dial.req.referrer_policy = referrer_policy;
             dial.req.csp = destination.map(|destination| Box::new(self.redirect_gate(destination)));
             self.queue_dial(dial);
+        }
+    }
+
+    // https://fetch.spec.whatwg.org/#concept-request-initiator-type
+    fn blitz_initiator_type(
+        &self,
+        kind: blitz_traits::net::RequestKind,
+        element: Option<crate::dom::tree::NodeId>,
+    ) -> Option<net::RequestInitiator> {
+        use blitz_traits::net::RequestKind;
+        let is = |tag: &str| {
+            element.is_some_and(|element| {
+                let world = self.world.borrow();
+                world.document(element).is_some_and(|parsed| {
+                    crate::dom::tree::is_html_element(&parsed.document.base, element.node, tag)
+                })
+            })
+        };
+        match kind {
+            RequestKind::Stylesheet if is("link") => Some(net::RequestInitiator::Link),
+            RequestKind::Image if is("img") => Some(net::RequestInitiator::Img),
+            RequestKind::Stylesheet | RequestKind::Image | RequestKind::Font => {
+                Some(net::RequestInitiator::Css)
+            }
+            RequestKind::Other => None,
         }
     }
 

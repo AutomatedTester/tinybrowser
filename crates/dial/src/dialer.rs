@@ -19,6 +19,8 @@ pub struct DialOptions {
     pub credentials: Option<net::BasicCredentials>,
     // https://developer.chrome.com/docs/extensions/develop/concepts/network-requests — an extension whose manifest grants the host reaches it without a CORS check
     pub cors_exempt: bool,
+    // https://w3c.github.io/webdriver-bidi/#network-events
+    pub observe_redirect: Option<net::RedirectObserver>,
 }
 
 pub trait Admission: Send + Sync {
@@ -154,6 +156,7 @@ impl Dialer {
         outbound.overrides = options.overrides;
         outbound.owner = self.owner;
         outbound.cors_exempt = options.cors_exempt;
+        outbound.observe_redirect = options.observe_redirect;
         // https://www.rfc-editor.org/rfc/rfc9111#section-4.1
         let mut sent = sent_headers(&outbound);
         if let Some(cookie) = self.agent.outbound_cookie_header(&outbound) {
@@ -681,6 +684,7 @@ mod tests {
                     overrides: overrides.clone(),
                     credentials: None,
                     cors_exempt: false,
+                    observe_redirect: None,
                 },
                 &Unlimited,
                 DialDelivery::Buffered,
@@ -701,6 +705,7 @@ mod tests {
                     overrides,
                     credentials: None,
                     cors_exempt: false,
+                    observe_redirect: None,
                 },
                 &Unlimited,
                 DialDelivery::Buffered,

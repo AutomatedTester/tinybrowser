@@ -443,6 +443,8 @@ pub enum NetworkCall {
     CancelDial { id: RequestId },
     DialRead { id: StreamId },
     CancelStream { id: StreamId },
+    // https://fetch.spec.whatwg.org/#concept-scheme-fetch — a response the renderer produced itself, reported so automation can observe it
+    LocalResponse(Box<(DialRequest, DialOutcome)>),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -641,7 +643,9 @@ impl ServiceReply {
                 ServiceReply::CookieStore(Vec::new())
             }
             ServiceCall::Network(
-                NetworkCall::CancelDial { .. } | NetworkCall::CancelStream { .. },
+                NetworkCall::CancelDial { .. }
+                | NetworkCall::CancelStream { .. }
+                | NetworkCall::LocalResponse(_),
             )
             | ServiceCall::Storage(
                 StorageCall::CookieSet { .. }

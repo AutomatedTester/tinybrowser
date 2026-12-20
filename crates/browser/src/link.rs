@@ -950,6 +950,10 @@ async fn route_service_call(
             assignment.network.cancel_stream(assignment_id, stream);
             send_reply(&context.responder, id, ServiceReply::Unit).await?;
         }
+        ServiceCall::Network(NetworkCall::LocalResponse(local)) => {
+            assignment.network.observe_local_response(&local);
+            send_reply(&context.responder, id, ServiceReply::Unit).await?;
+        }
         ServiceCall::Network(NetworkCall::CancelDial { id: target }) => {
             if let Some(dial) = context
                 .dials
@@ -2777,6 +2781,10 @@ impl ServiceContext {
                 )))
             }
             ServiceCall::Network(NetworkCall::CancelDial { .. }) => Some(ServiceReply::Unit),
+            ServiceCall::Network(NetworkCall::LocalResponse(local)) => {
+                authority.network.observe_local_response(&local);
+                Some(ServiceReply::Unit)
+            }
         }
     }
 

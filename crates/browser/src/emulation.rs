@@ -143,6 +143,10 @@ pub struct EmulationConfig {
     offline: Scoped<bool>,
     // https://w3c.github.io/webdriver-bidi/#session-emulated-user-agent
     identity: Scoped<net::ValidIdentity>,
+    // https://w3c.github.io/webdriver-bidi/#session-extra-headers
+    extra_headers: Scoped<Vec<(String, String)>>,
+    // https://w3c.github.io/webdriver-bidi/#navigable-cache-behavior-map
+    cache_bypass: Scoped<bool>,
 }
 
 impl EmulationConfig {
@@ -180,6 +184,54 @@ impl EmulationConfig {
     pub(crate) fn offline(&self, tab: Option<TabId>, user_context: &UserContextId) -> bool {
         self.offline
             .resolve(tab, user_context)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-network-setExtraHeaders
+    pub(crate) fn store_extra_headers(&mut self, target: Target, headers: Vec<(String, String)>) {
+        self.extra_headers.store(target, Some(headers));
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#update-request-headers
+    #[must_use]
+    pub(crate) fn extra_headers(
+        &self,
+        tab: Option<TabId>,
+        user_context: &UserContextId,
+    ) -> Vec<(String, String)> {
+        let layers = [
+            self.extra_headers.global.as_ref(),
+            self.extra_headers.user_contexts.get(user_context),
+            tab.and_then(|tab| self.extra_headers.tabs.get(&tab)),
+        ];
+        let mut merged: Vec<(String, String)> = Vec::new();
+        for (name, value) in layers.into_iter().flatten().flatten() {
+            // https://fetch.spec.whatwg.org/#concept-header-list-set
+            match merged
+                .iter_mut()
+                .find(|(existing, _)| existing.eq_ignore_ascii_case(name))
+            {
+                Some(entry) => entry.1.clone_from(value),
+                None => merged.push((name.clone(), value.clone())),
+            }
+        }
+        merged
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-network-setCacheBehavior
+    pub(crate) fn store_cache_bypass(&mut self, target: Target, bypass: bool) {
+        if target == Target::Global {
+            self.cache_bypass.tabs.clear();
+        }
+        self.cache_bypass.store(target, Some(bypass));
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#webdriver-bidi-cache-behavior
+    #[must_use]
+    pub(crate) fn cache_bypass(&self, tab: Option<TabId>) -> bool {
+        tab.and_then(|tab| self.cache_bypass.tabs.get(&tab))
+            .or(self.cache_bypass.global.as_ref())
             .copied()
             .unwrap_or(false)
     }
@@ -264,6 +316,8 @@ impl EmulationConfig {
         self.media_features.forget_tab(tab);
         self.max_touch_points.forget_tab(tab);
         self.offline.forget_tab(tab);
+        self.extra_headers.forget_tab(tab);
+        self.cache_bypass.forget_tab(tab);
     }
 
     pub(crate) fn forget_user_context(&mut self, user_context: &UserContextId) {
@@ -277,6 +331,7 @@ impl EmulationConfig {
         self.media_features.forget_user_context(user_context);
         self.max_touch_points.forget_user_context(user_context);
         self.offline.forget_user_context(user_context);
+        self.extra_headers.forget_user_context(user_context);
     }
 }
 

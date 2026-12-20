@@ -920,6 +920,31 @@ impl BrowserHandle {
         }
     }
 
+    // https://w3c.github.io/webdriver-bidi/#command-network-setExtraHeaders
+    pub fn store_extra_headers(
+        &self,
+        target: crate::Target,
+        headers: Vec<(String, String)>,
+    ) -> Result<(), BrowserError> {
+        self.ensure_open()?;
+        if self.context.store_extra_headers(target, headers) {
+            Ok(())
+        } else {
+            Err(BrowserError::UnknownUserContext)
+        }
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#command-network-setCacheBehavior
+    pub fn store_cache_bypass(
+        &self,
+        target: crate::Target,
+        bypass: bool,
+    ) -> Result<(), BrowserError> {
+        self.ensure_open()?;
+        self.context.store_cache_bypass(target, bypass);
+        Ok(())
+    }
+
     // https://w3c.github.io/webdriver-bidi/#store-webdriver-configuration
     pub fn store_locale(
         &self,

@@ -626,6 +626,26 @@ impl Navigations {
         (id, resume)
     }
 
+    // https://w3c.github.io/webdriver-bidi/#type-network-BaseParameters — a child navigable's request can reach the session before its navigationStarted, so the request reserves the id that navigationStarted then takes
+    fn for_frame_request(&mut self, key: (TabId, FrameId), url: &str) -> String {
+        if let Some(nav) = self.started.get(&key) {
+            return nav.id.clone();
+        }
+        if let Some(nav) = self.loading.get(&key).filter(|nav| nav.url == url) {
+            return nav.id.clone();
+        }
+        let queue = self.requested.entry(key).or_default();
+        if let Some(nav) = queue.iter().find(|nav| nav.url == url) {
+            return nav.id.clone();
+        }
+        let id = new_navigation_id();
+        queue.push_back(PendingNavigation {
+            id: id.clone(),
+            url: url.to_owned(),
+        });
+        id
+    }
+
     // https://w3c.github.io/webdriver-bidi/#type-network-BaseParameters
     fn for_request(&self, key: (TabId, FrameId)) -> Option<String> {
         self.started
@@ -2001,6 +2021,7 @@ struct RequestData<'a> {
     frame: FrameId,
     timestamp_ms: u64,
     cookies: &'a [browser::Cookie],
+    redirect_count: u32,
 }
 
 // https://w3c.github.io/webdriver-bidi/#get-the-request-data
@@ -2039,11 +2060,16 @@ async fn navigation_of_request(
     is_navigation: bool,
     tab: Option<TabId>,
     frame: FrameId,
+    url: &str,
 ) -> Nullable<bc::Navigation> {
     let Some(tab) = tab.filter(|_| is_navigation) else {
         return Nullable::Null;
     };
-    navigation_field(state.navigations.lock().await.for_request((tab, frame)))
+    let mut navigations = state.navigations.lock().await;
+    if frame != FrameId::MAIN {
+        return navigation_field(Some(navigations.for_frame_request((tab, frame), url)));
+    }
+    navigation_field(navigations.for_request((tab, frame)))
 }
 
 // https://w3c.github.io/webdriver-bidi/#get-the-response-data
@@ -2067,7 +2093,13 @@ fn bidi_response_data(
     });
     net::ResponseData {
         url: url.to_owned(),
-        protocol: "http/1.1".to_owned(),
+        // https://w3c.github.io/webdriver-bidi/#type-network-ResponseData
+        protocol: if url.starts_with("data:") {
+            "data"
+        } else {
+            "http/1.1"
+        }
+        .to_owned(),
         status: JsUint::from(u32::from(status)),
         status_text: status_text.to_owned(),
         from_cache,
@@ -2111,8 +2143,8 @@ async fn network_base(
             Nullable::Value(browsing_context_id(tab, frame))
         }),
         is_blocked,
-        navigation: navigation_of_request(state, is_navigation, tab, frame).await,
-        redirect_count: JsUint::from(0_u32),
+        navigation: navigation_of_request(state, is_navigation, tab, frame, request.url).await,
+        redirect_count: JsUint::from(request.redirect_count),
         request: bidi_request_data(request),
         timestamp: JsUint::saturating(request.timestamp_ms),
         user_context: Some(state.user_context_field(tab)),
@@ -2133,6 +2165,7 @@ async fn forward_before_request_sent(state: &Arc<BidiState>, event: NetworkEvent
         resource_type,
         initiator_type,
         body_size,
+        redirect_count,
         timestamp_ms,
         is_blocked,
         intercepts,
@@ -2158,6 +2191,7 @@ async fn forward_before_request_sent(state: &Arc<BidiState>, event: NetworkEvent
             frame,
             timestamp_ms,
             cookies: &request_cookies,
+            redirect_count,
         },
     )
     .await;
@@ -2195,6 +2229,7 @@ async fn forward_auth_required(state: &Arc<BidiState>, event: NetworkEvent) {
         resource_type,
         initiator_type,
         body_size,
+        redirect_count,
         status,
         status_text,
         headers,
@@ -2224,6 +2259,7 @@ async fn forward_auth_required(state: &Arc<BidiState>, event: NetworkEvent) {
             frame,
             timestamp_ms,
             cookies: &request_cookies,
+            redirect_count,
         },
     )
     .await;
@@ -2275,6 +2311,7 @@ async fn forward_response_started(state: &Arc<BidiState>, event: NetworkEvent) {
         resource_type,
         initiator_type,
         body_size,
+        redirect_count,
         status,
         status_text,
         headers,
@@ -2305,6 +2342,7 @@ async fn forward_response_started(state: &Arc<BidiState>, event: NetworkEvent) {
             frame,
             timestamp_ms,
             cookies: &request_cookies,
+            redirect_count,
         },
     )
     .await;
@@ -2344,6 +2382,7 @@ async fn forward_response_completed(state: &Arc<BidiState>, event: NetworkEvent)
         resource_type,
         initiator_type,
         body_size,
+        redirect_count,
         status,
         status_text,
         headers,
@@ -2373,6 +2412,7 @@ async fn forward_response_completed(state: &Arc<BidiState>, event: NetworkEvent)
             frame,
             timestamp_ms,
             cookies: &request_cookies,
+            redirect_count,
         },
     )
     .await;
@@ -2412,6 +2452,7 @@ async fn forward_fetch_error(state: &Arc<BidiState>, event: NetworkEvent) {
         resource_type,
         initiator_type,
         body_size,
+        redirect_count,
         error_text,
         timestamp_ms,
         ..
@@ -2436,6 +2477,7 @@ async fn forward_fetch_error(state: &Arc<BidiState>, event: NetworkEvent) {
             frame,
             timestamp_ms,
             cookies: &request_cookies,
+            redirect_count,
         },
     )
     .await;
@@ -2939,6 +2981,7 @@ mod tests {
                 frame: FrameId::MAIN,
                 timestamp_ms: 0,
                 cookies: &[cookie],
+                redirect_count: 0,
             }));
         assert_eq!(data["cookies"][0]["name"], "");
         assert_eq!(data["cookies"][0]["value"]["value"], "nameless");
