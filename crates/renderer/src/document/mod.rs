@@ -4082,6 +4082,7 @@ impl Document {
                 ParseStep::Meta(id) => {
                     self.world.borrow_mut().apply_meta_referrer(id);
                     self.apply_meta_csp(id);
+                    self.world.borrow_mut().apply_meta_refresh(id);
                     continue;
                 }
                 ParseStep::Script(id) => id,

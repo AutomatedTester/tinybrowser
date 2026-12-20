@@ -913,6 +913,7 @@ fn process_inserted(
             InsertedKind::Meta => {
                 world_ref.apply_meta_referrer(node.id);
                 world_ref.apply_meta_policy(node.id);
+                world_ref.apply_meta_refresh(node.id);
             }
             InsertedKind::Iframe
             | InsertedKind::Other

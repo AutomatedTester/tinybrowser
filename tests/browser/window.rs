@@ -1092,6 +1092,28 @@ fn a_refresh_delay_beyond_the_clock_never_fires() {
     );
 }
 
+// https://html.spec.whatwg.org/multipage/semantics.html#attr-meta-http-equiv-refresh
+#[test]
+fn a_parsed_refresh_meta_navigates_after_load() {
+    let page = "<!doctype html><head><meta http-equiv=\"refresh\" content=\"0;next\"></head>";
+    let (listener, origin) = server();
+    let served = TestServer::serve_on(
+        listener,
+        vec![
+            ("/page/index.html", ok("text/html", page.as_bytes())),
+            (
+                "/page/next",
+                ok("text/html", b"<!doctype html><title>next</title>"),
+            ),
+        ],
+    );
+    let (_fixture, _client, _session) = open_page(
+        "tinybrowser-refresh-parsed",
+        &format!("http://{origin}/page/index.html"),
+    );
+    served.wait("/page/next");
+}
+
 // https://html.spec.whatwg.org/multipage/browsers.html#popup-sandboxing-flag-set
 fn sibling_navigation(sandboxed: bool) -> Vec<String> {
     let victim = TestServer::start(

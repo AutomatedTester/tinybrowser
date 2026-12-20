@@ -3717,6 +3717,23 @@ impl World {
         }
     }
 
+    // https://html.spec.whatwg.org/multipage/semantics.html#attr-meta-http-equiv-refresh
+    pub(crate) fn apply_meta_refresh(&mut self, id: NodeId) {
+        let content = self.document(id).and_then(|parsed| {
+            let base = &parsed.document.base;
+            let equiv = crate::dom::tree::attr(base, id.node, "http-equiv")?;
+            if !equiv.eq_ignore_ascii_case("refresh") {
+                return None;
+            }
+            crate::dom::tree::attr(base, id.node, "content")
+                .filter(|content| !content.is_empty())
+                .map(str::to_owned)
+        });
+        if let Some(content) = content {
+            self.queue_declarative_refresh(content);
+        }
+    }
+
     // https://html.spec.whatwg.org/multipage/semantics.html#meta-referrer
     pub(crate) fn apply_meta_referrer(&mut self, id: NodeId) {
         let policy = self.document(id).and_then(|parsed| {
