@@ -48,6 +48,7 @@
     "Extensions.uninstall",
     "Fetch.continueRequest",
     "Fetch.continueResponse",
+    "Fetch.continueWithAuth",
     "Fetch.disable",
     "Fetch.enable",
     "Fetch.failRequest",
@@ -132,6 +133,7 @@
   ],
   "events": [
     "CSS.styleSheetAdded",
+    "Fetch.authRequired",
     "Fetch.requestPaused",
     "Inspector.targetCrashed",
     "Inspector.targetReloadedAfterCrash",

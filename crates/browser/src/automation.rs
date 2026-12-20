@@ -66,6 +66,15 @@ impl AutomationSession {
         self.browser.network_broker().remove_intercept(self.id, id)
     }
 
+    pub fn pending_intercept_phase(
+        &self,
+        request_id: NetworkRequestId,
+    ) -> Result<InterceptPhase, InterceptResolveError> {
+        self.browser
+            .network_broker()
+            .pending_intercept_phase(self.id, request_id)
+    }
+
     pub fn resolve_intercept(
         &self,
         request_id: NetworkRequestId,
