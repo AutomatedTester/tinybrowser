@@ -771,6 +771,27 @@ body:has(.demo) astro-dev-toolbar {
   .lab-panes {
     grid-template-rows: minmax(0, 1fr);
   }
+
+  .demo-section:has(.demo-workspace[data-lab="snapshot"]) {
+    height: auto;
+    min-height: max(34rem, calc(100svh - var(--header-h) - var(--main-pad-top) - var(--gutter)));
+  }
+
+  .demo-workspace[data-lab="snapshot"] {
+    grid-template-rows: auto;
+    align-items: start;
+  }
+
+  .demo-workspace[data-lab="snapshot"] .demo-stage-col > .lab-panes {
+    flex: none;
+    height: clamp(26rem, 62svh, 40rem);
+  }
+
+  .demo-workspace[data-lab="snapshot"] .demo-devtools {
+    height: clamp(26rem, 62svh, 40rem);
+    position: sticky;
+    top: var(--space-4);
+  }
 }
 
 .lab-panes {

@@ -281,14 +281,19 @@
 }
 
 .lab-snap-primary {
-  background: var(--fg-0);
-  color: var(--bg-0);
-  border-color: var(--fg-0);
+  border: 1px solid var(--fg-0);
+  background: var(--bg-2);
+  color: var(--fg-0);
+  font-family: var(--font-mono);
   font-weight: 600;
+  padding: 3px 12px;
+  text-decoration: none;
 }
 
 .lab-snap-primary:hover:not(:disabled) {
-  opacity: 0.88;
+  background: var(--bg-1);
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 
 .lab-snap-secondary {
@@ -313,15 +318,11 @@
 
 .lab-snap-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--space-3);
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-4);
 }
 
 @media (max-width: 760px) {
-  .lab-snap-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
   .lab-snap-secondary {
     margin-left: 0;
   }
