@@ -2,7 +2,7 @@ import * as Schema from "effect/Schema";
 
 import type {
   LogLevel,
-  RawClockRestorePolicy,
+  RawBindError,
   RawPrepareSnapshotOptions,
   RawRestoreSnapshotOptions,
   RawRngRestorePolicy,
@@ -11,31 +11,44 @@ import type {
 } from "./types.js";
 
 export const WASM_PAGE_BYTES = 65_536;
-export const SNAPSHOT_FORMAT_VERSION = 1;
+export const SNAPSHOT_FORMAT_VERSION = 2;
+export const BUILD_ID_SECTION = "tinybrowser:build-id";
+export const BUILD_ID_BYTES = 32;
 
-export const SnapshotModeSchema = Schema.Literals(["boot-only", "live"]);
+const U64_MAX = (1n << 64n) - 1n;
+
+export const SnapshotModeSchema = Schema.Literals(["boot-only", "live-tabs"]);
 export type SnapshotMode = typeof SnapshotModeSchema.Type;
 
-export const InFlightIoPolicySchema = Schema.Literals(["refuse", "cancel-all"]);
+export const InFlightIoPolicySchema = Schema.Literals([
+  "fail-if-pending",
+  "abort-pending",
+]);
 export type InFlightIoPolicy = typeof InFlightIoPolicySchema.Type;
 
 export const ClockRestorePolicySchema = Schema.Union([
   Schema.Struct({
-    kind: Schema.Literal("real-time"),
+    kind: Schema.Literal("keep-frozen"),
   }),
   Schema.Struct({
-    kind: Schema.Literal("deterministic"),
-    epochMillis: Schema.BigInt,
+    kind: Schema.Literal("advance-to-host"),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("set-explicit"),
+    epochMillis: Schema.Number,
   }),
 ]);
 export type ClockRestorePolicy = typeof ClockRestorePolicySchema.Type;
 
 export const RngRestorePolicySchema = Schema.Union([
   Schema.Struct({
-    kind: Schema.Literal("host-entropy"),
+    kind: Schema.Literal("keep-frozen"),
   }),
   Schema.Struct({
-    kind: Schema.Literal("deterministic-seed"),
+    kind: Schema.Literal("reseed-from-host"),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("set-seed"),
     seed: Schema.BigInt,
   }),
 ]);
@@ -54,19 +67,42 @@ export interface RestoreSnapshotOptions {
   readonly logLevel?: LogLevel;
 }
 
+export const InFlightIoCountsSchema = Schema.Struct({
+  fetches: Schema.Number,
+  websockets: Schema.Number,
+  fileReads: Schema.Number,
+  extensionReads: Schema.Number,
+});
+export type InFlightIoCounts = typeof InFlightIoCountsSchema.Type;
+
+export const SnapshotUserContextSchema = Schema.Struct({
+  id: Schema.String,
+  tabs: Schema.Array(Schema.BigInt),
+});
+export type SnapshotUserContext = typeof SnapshotUserContextSchema.Type;
+
 export const SnapshotManifestSchema = Schema.Struct({
   formatVersion: Schema.Number,
-  buildFingerprint: Schema.BigInt,
   mode: SnapshotModeSchema,
-  memoryBytes: Schema.BigInt,
+  memoryBytes: Schema.Number,
   extensionCount: Schema.Number,
   fontFamilyCount: Schema.Number,
+  userContexts: Schema.Array(SnapshotUserContextSchema),
+  abortedIo: InFlightIoCountsSchema,
 });
 export type SnapshotManifest = typeof SnapshotManifestSchema.Type;
+
+export const GuestClockReadingSchema = Schema.Struct({
+  monotonicNs: Schema.BigInt,
+  wallMs: Schema.Number,
+});
+export type GuestClockReading = typeof GuestClockReadingSchema.Type;
 
 export interface BrowserSnapshot {
   readonly manifest: SnapshotManifest;
   readonly memory: Uint8Array;
+  readonly buildId: Uint8Array;
+  readonly clock: GuestClockReading;
 }
 
 export const OpenResourcesCountsSchema = Schema.Struct({
@@ -76,14 +112,6 @@ export const OpenResourcesCountsSchema = Schema.Struct({
   webdriverSessions: Schema.Number,
 });
 export type OpenResourcesCounts = typeof OpenResourcesCountsSchema.Type;
-
-export const InFlightIoCountsSchema = Schema.Struct({
-  fetches: Schema.Number,
-  websockets: Schema.Number,
-  fileReads: Schema.Number,
-  extensionReads: Schema.Number,
-});
-export type InFlightIoCounts = typeof InFlightIoCountsSchema.Type;
 
 export const SnapshotErrorReasonSchema = Schema.Union([
   Schema.Struct({
@@ -110,8 +138,20 @@ export const SnapshotErrorReasonSchema = Schema.Union([
   }),
   Schema.Struct({
     _tag: Schema.Literal("BuildMismatch"),
-    expected: Schema.BigInt,
-    actual: Schema.BigInt,
+    expected: Schema.String,
+    actual: Schema.String,
+  }),
+  Schema.Struct({
+    _tag: Schema.Literal("BuildIdUnavailable"),
+    detail: Schema.String,
+  }),
+  Schema.Struct({
+    _tag: Schema.Literal("ClockWentBackwards"),
+    regressionNs: Schema.BigInt,
+  }),
+  Schema.Struct({
+    _tag: Schema.Literal("ReseedFailed"),
+    detail: Schema.String,
   }),
   Schema.Struct({
     _tag: Schema.Literal("Unsupported"),
@@ -131,7 +171,7 @@ export const SnapshotErrorReasonSchema = Schema.Union([
   }),
   Schema.Struct({
     _tag: Schema.Literal("MemorySizeMismatch"),
-    manifestBytes: Schema.BigInt,
+    manifestBytes: Schema.Number,
     actualBytes: Schema.Number,
   }),
   Schema.Struct({
@@ -161,18 +201,15 @@ export function prepareOptionsToWit(
   };
 }
 
-function clockPolicyToWit(policy: ClockRestorePolicy): RawClockRestorePolicy {
-  if (policy.kind === "real-time") {
-    return { tag: "real-time" };
-  }
-  return { tag: "deterministic", val: policy.epochMillis };
-}
-
 function rngPolicyToWit(policy: RngRestorePolicy): RawRngRestorePolicy {
-  if (policy.kind === "host-entropy") {
-    return { tag: "host-entropy" };
+  switch (policy.kind) {
+    case "keep-frozen":
+      return { tag: "keep-frozen" };
+    case "reseed-from-host":
+      return { tag: "reseed-from-host" };
+    case "set-seed":
+      return { tag: "set-seed", val: policy.seed };
   }
-  return { tag: "deterministic-seed", val: policy.seed };
 }
 
 export function restoreOptionsToWit(
@@ -181,21 +218,26 @@ export function restoreOptionsToWit(
 ): RawRestoreSnapshotOptions {
   return {
     expectedFormatVersion: manifest.formatVersion,
-    expectedBuildFingerprint: manifest.buildFingerprint,
-    clock: clockPolicyToWit(options.clock),
     rng: rngPolicyToWit(options.rng),
     ...(options.logLevel === undefined ? {} : { logLevel: options.logLevel }),
   };
 }
 
-export function manifestFromWit(raw: RawSnapshotManifest): SnapshotManifest {
+export function manifestFromWit(
+  raw: RawSnapshotManifest,
+  memoryBytes: number,
+): SnapshotManifest {
   return {
     formatVersion: raw.formatVersion,
-    buildFingerprint: raw.buildFingerprint,
     mode: raw.mode,
-    memoryBytes: raw.memoryBytes,
+    memoryBytes,
     extensionCount: raw.extensionCount,
     fontFamilyCount: raw.fontFamilyCount,
+    userContexts: raw.userContexts.map((context) => ({
+      id: context.id,
+      tabs: Array.from(context.tabs),
+    })),
+    abortedIo: { ...raw.abortedIo },
   };
 }
 
@@ -228,7 +270,13 @@ function formatSnapshotReason(reason: SnapshotErrorReason): string {
     case "FormatVersionMismatch":
       return `snapshot format version mismatch: expected ${reason.expected}, actual ${reason.actual}`;
     case "BuildMismatch":
-      return `snapshot build fingerprint mismatch: expected 0x${reason.expected.toString(16)}, actual 0x${reason.actual.toString(16)}`;
+      return `snapshot was taken by build ${reason.expected}, this engine is build ${reason.actual}`;
+    case "BuildIdUnavailable":
+      return `engine build id unavailable: ${reason.detail}`;
+    case "ClockWentBackwards":
+      return `guest monotonic clock went backwards by ${reason.regressionNs}ns across restore`;
+    case "ReseedFailed":
+      return `reseeding Math.random() failed: ${reason.detail}`;
     case "Unsupported":
       return `unsupported snapshot option: ${reason.detail}`;
     case "InvalidOption":
@@ -281,11 +329,15 @@ export function snapshotErrorFromRaw(cause: unknown): SnapshotError {
           expected: payload.val.expected,
           actual: payload.val.actual,
         });
-      case "build-mismatch":
+      case "clock-went-backwards":
         return makeSnapshotError({
-          _tag: "BuildMismatch",
-          expected: payload.val.expected,
-          actual: payload.val.actual,
+          _tag: "ClockWentBackwards",
+          regressionNs: payload.val,
+        });
+      case "reseed-failed":
+        return makeSnapshotError({
+          _tag: "ReseedFailed",
+          detail: payload.val,
         });
       case "unsupported":
         return makeSnapshotError({
@@ -315,7 +367,7 @@ export function validateSnapshotMemory(
       byteLength,
     });
   }
-  if (BigInt(byteLength) !== snapshot.manifest.memoryBytes) {
+  if (byteLength !== snapshot.manifest.memoryBytes) {
     return makeSnapshotError({
       _tag: "MemorySizeMismatch",
       manifestBytes: snapshot.manifest.memoryBytes,
@@ -333,7 +385,7 @@ export function writeSnapshotMemory(
   if (bytes.byteLength < currentBytes) {
     return makeSnapshotError({
       _tag: "MemorySizeMismatch",
-      manifestBytes: BigInt(currentBytes),
+      manifestBytes: currentBytes,
       actualBytes: bytes.byteLength,
     });
   }
@@ -343,4 +395,131 @@ export function writeSnapshotMemory(
   }
   new Uint8Array(target.buffer).set(bytes);
   return undefined;
+}
+
+export function validateRestoreOptions(
+  options: RestoreSnapshotOptions,
+): SnapshotError | undefined {
+  if (
+    options.clock.kind === "set-explicit" &&
+    !(Number.isFinite(options.clock.epochMillis) && options.clock.epochMillis >= 0)
+  ) {
+    return makeSnapshotError({
+      _tag: "InvalidOption",
+      detail: `clock.epochMillis must be non-negative finite Unix milliseconds, got ${options.clock.epochMillis}`,
+    });
+  }
+  if (
+    options.rng.kind === "set-seed" &&
+    (options.rng.seed < 0n || options.rng.seed > U64_MAX)
+  ) {
+    return makeSnapshotError({
+      _tag: "InvalidOption",
+      detail: `rng.seed must fit in an unsigned 64-bit integer, got ${options.rng.seed}`,
+    });
+  }
+  return undefined;
+}
+
+function buildIdHex(buildId: Uint8Array): string {
+  return Array.from(buildId, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+export function checkBuildId(
+  snapshotBuildId: Uint8Array,
+  engineBuildId: Uint8Array,
+): SnapshotError | undefined {
+  const expected = buildIdHex(snapshotBuildId);
+  const actual = buildIdHex(engineBuildId);
+  if (expected === actual) return undefined;
+  return makeSnapshotError({ _tag: "BuildMismatch", expected, actual });
+}
+
+export function readBuildId(
+  module: WebAssembly.Module,
+): Uint8Array | SnapshotError {
+  const sections = WebAssembly.Module.customSections(module, BUILD_ID_SECTION);
+  const [section] = sections;
+  if (sections.length !== 1 || section === undefined) {
+    return makeSnapshotError({
+      _tag: "BuildIdUnavailable",
+      detail: `core module has ${sections.length} "${BUILD_ID_SECTION}" custom sections, expected 1`,
+    });
+  }
+  if (section.byteLength !== BUILD_ID_BYTES) {
+    return makeSnapshotError({
+      _tag: "BuildIdUnavailable",
+      detail: `"${BUILD_ID_SECTION}" custom section has ${section.byteLength} bytes, expected ${BUILD_ID_BYTES}`,
+    });
+  }
+  return new Uint8Array(section.slice(0));
+}
+
+export const BindErrorReasonSchema = Schema.Union([
+  Schema.Struct({
+    _tag: Schema.Literal("NoSuchUserContext"),
+    id: Schema.String,
+  }),
+  Schema.Struct({
+    _tag: Schema.Literal("NoSuchTab"),
+    id: Schema.BigInt,
+  }),
+  Schema.Struct({
+    _tag: Schema.Literal("Frozen"),
+  }),
+]);
+export type BindErrorReason = typeof BindErrorReasonSchema.Type;
+
+export class BindError extends Schema.TaggedError<
+  BindError,
+  { readonly brand: unique symbol }
+>()(
+  "BindError",
+  {
+    reason: BindErrorReasonSchema,
+    message: Schema.String,
+  },
+) {}
+
+function formatBindReason(reason: BindErrorReason): string {
+  switch (reason._tag) {
+    case "NoSuchUserContext":
+      return `no open user context with id ${reason.id}`;
+    case "NoSuchTab":
+      return `no open tab with id ${reason.id}`;
+    case "Frozen":
+      return "browser is frozen for snapshot; call unfreezeSnapshot() first";
+  }
+}
+
+function makeBindError(reason: BindErrorReason): BindError {
+  return new BindError({ reason, message: formatBindReason(reason) });
+}
+
+function isRawBindError(value: unknown): value is RawBindError {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "tag" in value &&
+    (value.tag === "no-such-user-context" ||
+      value.tag === "no-such-tab" ||
+      value.tag === "frozen")
+  );
+}
+
+export function bindErrorFromRaw(cause: unknown): BindError {
+  if (cause instanceof BindError) return cause;
+  const payload =
+    typeof cause === "object" && cause !== null && "payload" in cause
+      ? cause.payload
+      : cause;
+  if (!isRawBindError(payload)) throw cause;
+  switch (payload.tag) {
+    case "no-such-user-context":
+      return makeBindError({ _tag: "NoSuchUserContext", id: payload.val });
+    case "no-such-tab":
+      return makeBindError({ _tag: "NoSuchTab", id: payload.val });
+    case "frozen":
+      return makeBindError({ _tag: "Frozen" });
+  }
 }

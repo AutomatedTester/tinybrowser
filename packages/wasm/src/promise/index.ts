@@ -19,10 +19,12 @@ import { WasmModule } from "../wasm-module.js";
 import { Wasi } from "../wasi.js";
 import type { WasiSinks } from "../wasi.js";
 import { WebSocketFactory } from "../web-socket.js";
-import { SnapshotError } from "../snapshot.js";
+import { BindError, SnapshotError } from "../snapshot.js";
 import type {
+  BindErrorReason,
   BrowserSnapshot,
   ClockRestorePolicy,
+  GuestClockReading,
   InFlightIoCounts,
   InFlightIoPolicy,
   OpenResourcesCounts,
@@ -32,6 +34,7 @@ import type {
   SnapshotErrorReason,
   SnapshotManifest,
   SnapshotMode,
+  SnapshotUserContext,
 } from "../snapshot.js";
 
 export type ModuleSource =
@@ -131,10 +134,12 @@ export async function restoreTinyBrowser(
   );
 }
 
-export { SnapshotError };
+export { BindError, SnapshotError };
 export type {
+  BindErrorReason,
   BrowserSnapshot,
   ClockRestorePolicy,
+  GuestClockReading,
   InFlightIoCounts,
   InFlightIoPolicy,
   Instantiate,
@@ -147,6 +152,7 @@ export type {
   SnapshotErrorReason,
   SnapshotManifest,
   SnapshotMode,
+  SnapshotUserContext,
   TinyBrowser,
   TinyBrowserOptions,
 };

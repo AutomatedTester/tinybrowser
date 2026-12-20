@@ -18,6 +18,14 @@ export class RecordingEngine implements RawBrowser {
     throw new Error("the tear model does not create user contexts");
   }
 
+  userContextIds(): string[] {
+    return [];
+  }
+
+  bindUserContext(_id: string): RawUserContext {
+    throw new Error("the tear model does not bind user contexts");
+  }
+
   createCdpSession(_targetTab?: bigint): RawCdpSession {
     throw new Error("the tear model does not create CDP sessions");
   }

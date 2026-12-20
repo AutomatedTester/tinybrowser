@@ -219,7 +219,12 @@ export type {
 } from "./wasi.js";
 
 export {
+  BUILD_ID_BYTES,
+  BUILD_ID_SECTION,
+  BindError,
+  BindErrorReasonSchema,
   ClockRestorePolicySchema,
+  GuestClockReadingSchema,
   InFlightIoCountsSchema,
   InFlightIoPolicySchema,
   OpenResourcesCountsSchema,
@@ -230,11 +235,14 @@ export {
   SnapshotErrorReasonSchema,
   SnapshotManifestSchema,
   SnapshotModeSchema,
+  SnapshotUserContextSchema,
   WASM_PAGE_BYTES,
 } from "./snapshot.js";
 export type {
+  BindErrorReason,
   BrowserSnapshot,
   ClockRestorePolicy,
+  GuestClockReading,
   InFlightIoCounts,
   InFlightIoPolicy,
   OpenResourcesCounts,
@@ -244,4 +252,6 @@ export type {
   SnapshotErrorReason,
   SnapshotManifest,
   SnapshotMode,
+  SnapshotUserContext,
 } from "./snapshot.js";
+export { GuestClock } from "./guest-clock.js";

@@ -514,6 +514,11 @@ interface engine {
     }
 
     resource user-context {
+        id: func() -> string;
+        tab-ids: func() -> list<u64>;
+        bind-tab: func(id: u64) -> result<tab, bind-error>;
+        /// https://w3c.github.io/webdriver-bidi/#command-browser-removeUserContext
+        close: func() -> result<_, string>;
         /// https://w3c.github.io/webdriver-bidi/#command-browsingContext-create
         create-tab: func() -> result<tab, string>;
         user-agent: func() -> string;
@@ -613,26 +618,25 @@ interface engine {
         window-id: func() -> option<u64>;
         window-opener: func() -> option<u64>;
         is-closed: func() -> bool;
+        /// https://w3c.github.io/webdriver-bidi/#command-browsingContext-close
+        close: func() -> result<_, string>;
     }
 
     enum snapshot-mode {
         boot-only,
-        live,
+        live-tabs,
     }
 
     enum in-flight-io-policy {
-        refuse,
-        cancel-all,
+        fail-if-pending,
+        abort-pending,
     }
 
-    variant clock-restore-policy {
-        real-time,
-        deterministic(u64),
-    }
-
+    /// https://tc39.es/ecma262/#sec-math.random
     variant rng-restore-policy {
-        host-entropy,
-        deterministic-seed(u64),
+        keep-frozen,
+        reseed-from-host,
+        set-seed(u64),
     }
 
     record prepare-snapshot-options {
@@ -643,26 +647,8 @@ interface engine {
 
     record restore-snapshot-options {
         expected-format-version: u32,
-        expected-build-fingerprint: u64,
-        clock: clock-restore-policy,
         rng: rng-restore-policy,
         log-level: option<string>,
-    }
-
-    record snapshot-manifest {
-        format-version: u32,
-        build-fingerprint: u64,
-        mode: snapshot-mode,
-        memory-bytes: u64,
-        extension-count: u32,
-        font-family-count: u32,
-    }
-
-    record open-resources-counts {
-        user-contexts: u32,
-        tabs: u32,
-        cdp-sessions: u32,
-        webdriver-sessions: u32,
     }
 
     record in-flight-io-counts {
@@ -672,14 +658,30 @@ interface engine {
         extension-reads: u32,
     }
 
+    record snapshot-user-context {
+        id: string,
+        tabs: list<u64>,
+    }
+
+    record snapshot-manifest {
+        format-version: u32,
+        mode: snapshot-mode,
+        extension-count: u32,
+        font-family-count: u32,
+        user-contexts: list<snapshot-user-context>,
+        aborted-io: in-flight-io-counts,
+    }
+
+    record open-resources-counts {
+        user-contexts: u32,
+        tabs: u32,
+        cdp-sessions: u32,
+        webdriver-sessions: u32,
+    }
+
     record format-version-mismatch {
         expected: u32,
         actual: u32,
-    }
-
-    record build-fingerprint-mismatch {
-        expected: u64,
-        actual: u64,
     }
 
     variant snapshot-error {
@@ -689,9 +691,16 @@ interface engine {
         not-frozen,
         no-snapshot-root,
         format-version-mismatch(format-version-mismatch),
-        build-mismatch(build-fingerprint-mismatch),
+        clock-went-backwards(u64),
+        reseed-failed(string),
         unsupported(string),
         invalid-option(string),
+    }
+
+    variant bind-error {
+        no-such-user-context(string),
+        no-such-tab(u64),
+        frozen,
     }
 
     resource browser {
@@ -732,6 +741,8 @@ interface engine {
         cdp-json-protocol: func() -> string;
         prepare-snapshot: func(options: prepare-snapshot-options) -> result<snapshot-manifest, snapshot-error>;
         unfreeze-snapshot: func() -> result<_, snapshot-error>;
+        user-context-ids: func() -> list<string>;
+        bind-user-context: func(id: string) -> result<user-context, bind-error>;
     }
 
     restore-snapshot: func(options: restore-snapshot-options) -> result<browser, snapshot-error>;

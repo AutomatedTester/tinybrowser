@@ -28,6 +28,8 @@ use crate::input::MAX_UPLOAD_BYTES;
 type FilesAnswer = Result<Vec<(String, Vec<u8>)>, WireFileReadError>;
 type ExtensionAnswer = Result<ExtensionFiles, WireFileReadError>;
 
+const ABORTED: &str = "the read was aborted for a snapshot";
+
 #[derive(Clone)]
 pub(crate) struct HostFiles {
     inner: Arc<Exchanges>,
@@ -72,6 +74,23 @@ impl HostFiles {
 
     pub(crate) fn pending_extension_read_count(&self) -> u32 {
         u32::try_from(lock(&self.inner.extensions).len()).unwrap_or(u32::MAX)
+    }
+
+    pub(crate) fn abort_all(&self) {
+        let files: Vec<Arc<Exchange<FilesAnswer>>> = lock(&self.inner.files)
+            .drain()
+            .map(|(_, exchange)| exchange)
+            .collect();
+        for exchange in files {
+            exchange.complete(Err(WireFileReadError::Failed(ABORTED.to_owned())));
+        }
+        let extensions: Vec<Arc<Exchange<ExtensionAnswer>>> = lock(&self.inner.extensions)
+            .drain()
+            .map(|(_, exchange)| exchange)
+            .collect();
+        for exchange in extensions {
+            exchange.complete(Err(WireFileReadError::Failed(ABORTED.to_owned())));
+        }
     }
 
     async fn read(self, paths: Vec<String>) -> Result<Vec<(String, Vec<u8>)>, FileReadError> {
@@ -375,5 +394,20 @@ mod tests {
                 "lastModified": 0,
             })
         );
+    }
+
+    #[test]
+    fn aborting_fails_every_read_and_ignores_the_late_host_answer() {
+        let files = HostFiles::new();
+        let read = Arc::new(Exchange::new());
+        let extension = Arc::new(Exchange::new());
+        lock(&files.inner.files).insert(4, Arc::clone(&read));
+        lock(&files.inner.extensions).insert(5, Arc::clone(&extension));
+
+        files.abort_all();
+        assert!(read.is_completed());
+        assert!(extension.is_completed());
+        assert!(!files.complete_files(4, Ok(Vec::new())));
+        assert!(!files.complete_extension(5, Err(WireFileReadError::Failed("late".to_owned()))));
     }
 }

@@ -1,221 +1,294 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use browser::{Browser, BrowserHandle};
 use logging::Level;
 
 use crate::bindings::exports::tinybrowser::browser::engine::{
-    BuildFingerprintMismatch, ClockRestorePolicy, FormatVersionMismatch, InFlightIoCounts,
-    InFlightIoPolicy, OpenResourcesCounts, PrepareSnapshotOptions, RestoreSnapshotOptions,
-    RngRestorePolicy, SnapshotError, SnapshotManifest, SnapshotMode,
+    FormatVersionMismatch, InFlightIoCounts, InFlightIoPolicy, OpenResourcesCounts,
+    PrepareSnapshotOptions, RestoreSnapshotOptions, RngRestorePolicy, SnapshotError,
+    SnapshotManifest, SnapshotMode,
 };
 use crate::exchange::lock;
 use crate::host_files::HostFiles;
 use crate::host_transport::HostTransport;
+use crate::registry::Registry;
 use crate::runtime;
 
-include!(concat!(env!("OUT_DIR"), "/snapshot_build.rs"));
+pub(crate) const SNAPSHOT_FORMAT_VERSION: u32 = 2;
 
-pub(crate) const SNAPSHOT_FORMAT_VERSION: u32 = 1;
+const MAX_ABORT_ROUNDS: usize = 16;
 
-pub(crate) struct OpenResources {
-    user_contexts: AtomicU32,
-    tabs: AtomicU32,
-    cdp_sessions: AtomicU32,
-    webdriver_sessions: AtomicU32,
+pub(crate) struct ProtocolSessions {
+    cdp: AtomicU32,
+    webdriver: AtomicU32,
 }
 
-impl OpenResources {
-    pub(crate) fn new() -> Self {
+impl ProtocolSessions {
+    pub(crate) const fn new() -> Self {
         Self {
-            user_contexts: AtomicU32::new(0),
-            tabs: AtomicU32::new(0),
-            cdp_sessions: AtomicU32::new(0),
-            webdriver_sessions: AtomicU32::new(0),
+            cdp: AtomicU32::new(0),
+            webdriver: AtomicU32::new(0),
         }
     }
 
-    pub(crate) fn track_user_context(self: &Arc<Self>) -> ResourceGuard {
-        self.user_contexts.fetch_add(1, Ordering::Relaxed);
-        ResourceGuard {
-            resources: Arc::clone(self),
-            kind: ResourceKind::UserContext,
+    pub(crate) fn track_cdp(self: &Arc<Self>) -> SessionGuard {
+        self.cdp.fetch_add(1, Ordering::Relaxed);
+        SessionGuard {
+            sessions: Arc::clone(self),
+            kind: SessionKind::Cdp,
         }
     }
 
-    pub(crate) fn track_tab(self: &Arc<Self>) -> ResourceGuard {
-        self.tabs.fetch_add(1, Ordering::Relaxed);
-        ResourceGuard {
-            resources: Arc::clone(self),
-            kind: ResourceKind::Tab,
+    pub(crate) fn track_webdriver(self: &Arc<Self>) -> SessionGuard {
+        self.webdriver.fetch_add(1, Ordering::Relaxed);
+        SessionGuard {
+            sessions: Arc::clone(self),
+            kind: SessionKind::Webdriver,
         }
     }
 
-    pub(crate) fn track_cdp_session(self: &Arc<Self>) -> ResourceGuard {
-        self.cdp_sessions.fetch_add(1, Ordering::Relaxed);
-        ResourceGuard {
-            resources: Arc::clone(self),
-            kind: ResourceKind::CdpSession,
-        }
+    fn cdp_count(&self) -> u32 {
+        self.cdp.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn track_webdriver_session(self: &Arc<Self>) -> ResourceGuard {
-        self.webdriver_sessions.fetch_add(1, Ordering::Relaxed);
-        ResourceGuard {
-            resources: Arc::clone(self),
-            kind: ResourceKind::WebdriverSession,
-        }
-    }
-
-    pub(crate) fn counts(&self) -> OpenResourcesCounts {
-        OpenResourcesCounts {
-            user_contexts: self.user_contexts.load(Ordering::Relaxed),
-            tabs: self.tabs.load(Ordering::Relaxed),
-            cdp_sessions: self.cdp_sessions.load(Ordering::Relaxed),
-            webdriver_sessions: self.webdriver_sessions.load(Ordering::Relaxed),
-        }
+    fn webdriver_count(&self) -> u32 {
+        self.webdriver.load(Ordering::Relaxed)
     }
 }
 
-enum ResourceKind {
-    UserContext,
-    Tab,
-    CdpSession,
-    WebdriverSession,
+enum SessionKind {
+    Cdp,
+    Webdriver,
 }
 
-pub(crate) struct ResourceGuard {
-    resources: Arc<OpenResources>,
-    kind: ResourceKind,
+pub(crate) struct SessionGuard {
+    sessions: Arc<ProtocolSessions>,
+    kind: SessionKind,
 }
 
-impl Drop for ResourceGuard {
+impl Drop for SessionGuard {
     fn drop(&mut self) {
         let counter = match self.kind {
-            ResourceKind::UserContext => &self.resources.user_contexts,
-            ResourceKind::Tab => &self.resources.tabs,
-            ResourceKind::CdpSession => &self.resources.cdp_sessions,
-            ResourceKind::WebdriverSession => &self.resources.webdriver_sessions,
+            SessionKind::Cdp => &self.sessions.cdp,
+            SessionKind::Webdriver => &self.sessions.webdriver,
         };
         counter.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
 pub(crate) struct LiveBrowser {
-    pub(crate) browser: Browser,
+    browser: Mutex<Option<Browser>>,
     pub(crate) handle: BrowserHandle,
     pub(crate) transport: Arc<HostTransport>,
     pub(crate) files: HostFiles,
-    pub(crate) open_resources: Arc<OpenResources>,
-    pub(crate) font_family_count: u32,
+    pub(crate) sessions: Arc<ProtocolSessions>,
+    pub(crate) registry: Arc<Registry>,
+    font_family_count: AtomicU32,
+}
+
+impl LiveBrowser {
+    pub(crate) fn new(browser: Browser, transport: Arc<HostTransport>) -> Arc<Self> {
+        let handle = browser.handle().clone();
+        Arc::new(Self {
+            browser: Mutex::new(Some(browser)),
+            handle,
+            transport,
+            files: HostFiles::new(),
+            sessions: Arc::new(ProtocolSessions::new()),
+            registry: Arc::new(Registry::new()),
+            font_family_count: AtomicU32::new(0),
+        })
+    }
+
+    pub(crate) fn add_font_families(&self, added: u32) {
+        let _previous =
+            self.font_family_count
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                    Some(count.saturating_add(added))
+                });
+    }
+
+    pub(crate) fn take_browser(&self) -> Option<Browser> {
+        lock(&self.browser).take()
+    }
+
+    fn in_flight_io(&self) -> InFlightIoCounts {
+        InFlightIoCounts {
+            fetches: self.transport.pending_fetch_count(),
+            websockets: self.transport.open_websocket_count(),
+            file_reads: self.files.pending_file_read_count(),
+            extension_reads: self.files.pending_extension_read_count(),
+        }
+    }
+
+    fn open_resources(&self) -> OpenResourcesCounts {
+        OpenResourcesCounts {
+            user_contexts: self.registry.context_count(),
+            tabs: self.registry.tab_count(),
+            cdp_sessions: self.sessions.cdp_count(),
+            webdriver_sessions: self.sessions.webdriver_count(),
+        }
+    }
 }
 
 struct SnapshotRoot {
     format_version: u32,
-    build_fingerprint: u64,
-    live: LiveBrowser,
+    frozen_at: Instant,
+    live: Arc<LiveBrowser>,
 }
 
 static SNAPSHOT_ROOT: Mutex<Option<SnapshotRoot>> = Mutex::new(None);
 
-#[cfg(target_arch = "wasm32")]
-fn linear_memory_bytes() -> u64 {
-    (core::arch::wasm32::memory_size(0) as u64).saturating_mul(65_536)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn linear_memory_bytes() -> u64 {
-    0
-}
-
-fn has_open_resources(counts: &OpenResourcesCounts) -> bool {
-    counts.user_contexts > 0
-        || counts.tabs > 0
-        || counts.cdp_sessions > 0
-        || counts.webdriver_sessions > 0
-}
-
-fn has_in_flight_io(counts: &InFlightIoCounts) -> bool {
+const fn has_in_flight_io(counts: &InFlightIoCounts) -> bool {
     counts.fetches > 0
         || counts.websockets > 0
         || counts.file_reads > 0
         || counts.extension_reads > 0
 }
 
-pub(crate) fn prepare(
-    state: &Mutex<Option<LiveBrowser>>,
-    options: PrepareSnapshotOptions,
-) -> Result<SnapshotManifest, SnapshotError> {
-    if options.mode != SnapshotMode::BootOnly {
-        return Err(SnapshotError::Unsupported(
-            "live snapshot mode is not supported yet; use boot-only".to_owned(),
-        ));
-    }
-    if options.in_flight_io != InFlightIoPolicy::Refuse {
-        return Err(SnapshotError::Unsupported(
-            "cancel-all in-flight I/O policy is not supported yet; use refuse".to_owned(),
-        ));
-    }
-
-    let _ = runtime::pump();
-
-    let mut slot = lock(state);
-    let Some(live) = slot.as_ref() else {
-        return Err(SnapshotError::AlreadyFrozen);
-    };
-
-    let open_counts = live.open_resources.counts();
-    if has_open_resources(&open_counts) {
-        return Err(SnapshotError::OpenResources(open_counts));
-    }
-
-    let io_counts = InFlightIoCounts {
-        fetches: live.transport.pending_fetch_count(),
-        websockets: live.transport.open_websocket_count(),
-        file_reads: live.files.pending_file_read_count(),
-        extension_reads: live.files.pending_extension_read_count(),
-    };
-    if has_in_flight_io(&io_counts) {
-        return Err(SnapshotError::InFlightIo(io_counts));
-    }
-
-    let extension_count = u32::try_from(live.handle.extensions().len()).unwrap_or(u32::MAX);
-    let font_family_count = live.font_family_count;
-
-    let live = slot.take().ok_or(SnapshotError::AlreadyFrozen)?;
-    let mut root = lock(&SNAPSHOT_ROOT);
-    *root = Some(SnapshotRoot {
-        format_version: SNAPSHOT_FORMAT_VERSION,
-        build_fingerprint: BUILD_FINGERPRINT,
-        live,
-    });
-    drop(root);
-    drop(slot);
-
-    Ok(SnapshotManifest {
-        format_version: SNAPSHOT_FORMAT_VERSION,
-        build_fingerprint: BUILD_FINGERPRINT,
-        mode: options.mode,
-        memory_bytes: linear_memory_bytes(),
-        extension_count,
-        font_family_count,
-    })
+const fn add_io_counts(total: &mut InFlightIoCounts, counts: &InFlightIoCounts) {
+    total.fetches = total.fetches.saturating_add(counts.fetches);
+    total.websockets = total.websockets.saturating_add(counts.websockets);
+    total.file_reads = total.file_reads.saturating_add(counts.file_reads);
+    total.extension_reads = total.extension_reads.saturating_add(counts.extension_reads);
 }
 
-pub(crate) fn unfreeze(state: &Mutex<Option<LiveBrowser>>) -> Result<(), SnapshotError> {
-    let mut slot = lock(state);
-    if slot.is_some() {
-        return Err(SnapshotError::NotFrozen);
+const fn no_io() -> InFlightIoCounts {
+    InFlightIoCounts {
+        fetches: 0,
+        websockets: 0,
+        file_reads: 0,
+        extension_reads: 0,
     }
-    let mut root = lock(&SNAPSHOT_ROOT);
-    let Some(snapshot) = root.take() else {
-        return Err(SnapshotError::NoSnapshotRoot);
+}
+
+fn settle() {
+    while runtime::pump() {}
+}
+
+fn check_open_resources(live: &LiveBrowser, mode: SnapshotMode) -> Result<(), SnapshotError> {
+    let counts = live.open_resources();
+    let refused = match mode {
+        SnapshotMode::BootOnly => {
+            counts.user_contexts > 0
+                || counts.tabs > 0
+                || counts.cdp_sessions > 0
+                || counts.webdriver_sessions > 0
+        }
+        SnapshotMode::LiveTabs => counts.cdp_sessions > 0 || counts.webdriver_sessions > 0,
     };
-    *slot = Some(snapshot.live);
+    if refused {
+        return Err(SnapshotError::OpenResources(counts));
+    }
     Ok(())
 }
 
-pub(crate) fn restore(options: &RestoreSnapshotOptions) -> Result<LiveBrowser, SnapshotError> {
+// https://fetch.spec.whatwg.org/#concept-fetch-terminate
+// https://websockets.spec.whatwg.org/#fail-the-websocket-connection
+fn quiesce_io(
+    live: &LiveBrowser,
+    policy: InFlightIoPolicy,
+) -> Result<InFlightIoCounts, SnapshotError> {
+    let mut aborted = no_io();
+    for _ in 0..MAX_ABORT_ROUNDS {
+        let pending = live.in_flight_io();
+        if !has_in_flight_io(&pending) {
+            return Ok(aborted);
+        }
+        if policy == InFlightIoPolicy::FailIfPending {
+            return Err(SnapshotError::InFlightIo(pending));
+        }
+        live.transport.abort_all();
+        live.files.abort_all();
+        add_io_counts(&mut aborted, &pending);
+        settle();
+    }
+    let pending = live.in_flight_io();
+    if has_in_flight_io(&pending) {
+        return Err(SnapshotError::InFlightIo(pending));
+    }
+    Ok(aborted)
+}
+
+pub(crate) fn prepare(
+    live: &Arc<LiveBrowser>,
+    options: PrepareSnapshotOptions,
+) -> Result<SnapshotManifest, SnapshotError> {
+    if options.drop_render_caches {
+        return Err(SnapshotError::Unsupported(
+            "drop-render-caches is not supported yet".to_owned(),
+        ));
+    }
+    if runtime::is_frozen() {
+        return Err(SnapshotError::AlreadyFrozen);
+    }
+    settle();
+    live.registry.sync_lifecycle();
+    check_open_resources(live, options.mode)?;
+    let aborted_io = quiesce_io(live, options.in_flight_io)?;
+    live.registry.sync_lifecycle();
+    check_open_resources(live, options.mode)?;
+
+    let manifest = SnapshotManifest {
+        format_version: SNAPSHOT_FORMAT_VERSION,
+        mode: options.mode,
+        extension_count: u32::try_from(live.handle.extensions().len()).unwrap_or(u32::MAX),
+        font_family_count: live.font_family_count.load(Ordering::Relaxed),
+        user_contexts: live.registry.manifest(),
+        aborted_io,
+    };
+    runtime::freeze();
+    *lock(&SNAPSHOT_ROOT) = Some(SnapshotRoot {
+        format_version: SNAPSHOT_FORMAT_VERSION,
+        frozen_at: Instant::now(),
+        live: Arc::clone(live),
+    });
+    Ok(manifest)
+}
+
+pub(crate) fn unfreeze(live: &Arc<LiveBrowser>) -> Result<(), SnapshotError> {
+    if !runtime::is_frozen() {
+        return Err(SnapshotError::NotFrozen);
+    }
+    let mut root = lock(&SNAPSHOT_ROOT);
+    match root.as_ref() {
+        Some(snapshot) if Arc::ptr_eq(&snapshot.live, live) => {}
+        Some(_) | None => return Err(SnapshotError::NoSnapshotRoot),
+    }
+    *root = None;
+    drop(root);
+    runtime::thaw();
+    Ok(())
+}
+
+pub(crate) fn discard(live: &Arc<LiveBrowser>) {
+    let mut root = lock(&SNAPSHOT_ROOT);
+    if root
+        .as_ref()
+        .is_some_and(|snapshot| Arc::ptr_eq(&snapshot.live, live))
+    {
+        *root = None;
+        drop(root);
+        runtime::thaw();
+    }
+}
+
+fn restore_seed(policy: RngRestorePolicy) -> Result<Option<u64>, SnapshotError> {
+    match policy {
+        RngRestorePolicy::KeepFrozen => Ok(None),
+        RngRestorePolicy::SetSeed(seed) => Ok(Some(seed)),
+        RngRestorePolicy::ReseedFromHost => {
+            let mut bytes = [0_u8; 8];
+            getrandom::fill(&mut bytes)
+                .map_err(|error| SnapshotError::ReseedFailed(error.to_string()))?;
+            Ok(Some(u64::from_le_bytes(bytes)))
+        }
+    }
+}
+
+pub(crate) fn restore(options: &RestoreSnapshotOptions) -> Result<Arc<LiveBrowser>, SnapshotError> {
     if options.expected_format_version != SNAPSHOT_FORMAT_VERSION {
         return Err(SnapshotError::FormatVersionMismatch(
             FormatVersionMismatch {
@@ -224,23 +297,7 @@ pub(crate) fn restore(options: &RestoreSnapshotOptions) -> Result<LiveBrowser, S
             },
         ));
     }
-    if options.expected_build_fingerprint != BUILD_FINGERPRINT {
-        return Err(SnapshotError::BuildMismatch(BuildFingerprintMismatch {
-            expected: options.expected_build_fingerprint,
-            actual: BUILD_FINGERPRINT,
-        }));
-    }
-    if !matches!(options.clock, ClockRestorePolicy::RealTime) {
-        return Err(SnapshotError::Unsupported(
-            "deterministic clock restore is not supported yet; use real-time".to_owned(),
-        ));
-    }
-    if !matches!(options.rng, RngRestorePolicy::HostEntropy) {
-        return Err(SnapshotError::Unsupported(
-            "deterministic-seed RNG restore is not supported yet; use host-entropy".to_owned(),
-        ));
-    }
-    let parsed_level: Option<Level> = match options.log_level {
+    let level: Option<Level> = match options.log_level {
         Some(ref value) => Some(
             value
                 .parse()
@@ -248,9 +305,10 @@ pub(crate) fn restore(options: &RestoreSnapshotOptions) -> Result<LiveBrowser, S
         ),
         None => None,
     };
+    let seed = restore_seed(options.rng)?;
 
     let mut root = lock(&SNAPSHOT_ROOT);
-    let Some(snapshot) = root.take() else {
+    let Some(snapshot) = root.as_ref() else {
         return Err(SnapshotError::NoSnapshotRoot);
     };
     if snapshot.format_version != SNAPSHOT_FORMAT_VERSION {
@@ -261,14 +319,26 @@ pub(crate) fn restore(options: &RestoreSnapshotOptions) -> Result<LiveBrowser, S
             },
         ));
     }
-    if snapshot.build_fingerprint != BUILD_FINGERPRINT {
-        return Err(SnapshotError::BuildMismatch(BuildFingerprintMismatch {
-            expected: BUILD_FINGERPRINT,
-            actual: snapshot.build_fingerprint,
-        }));
+    let now = Instant::now();
+    if now < snapshot.frozen_at {
+        let regression = snapshot.frozen_at.duration_since(now).as_nanos();
+        return Err(SnapshotError::ClockWentBackwards(
+            u64::try_from(regression).unwrap_or(u64::MAX),
+        ));
     }
-    if let Some(level) = parsed_level {
+    let Some(snapshot) = root.take() else {
+        return Err(SnapshotError::NoSnapshotRoot);
+    };
+    drop(root);
+
+    runtime::thaw();
+    if let Some(level) = level {
         logging::set_level(level);
+    }
+    if let Some(seed) = seed {
+        runtime::drive_sync(snapshot.live.handle.reseed_random(seed))
+            .map_err(SnapshotError::ReseedFailed)?
+            .map_err(|error| SnapshotError::ReseedFailed(error.to_string()))?;
     }
     Ok(snapshot.live)
 }

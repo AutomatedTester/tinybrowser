@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   cpSync,
   existsSync,
@@ -96,6 +97,60 @@ function verifyCoreWasmSurface(corePath: string): void {
       `build-wasm: expected 1 exported linear memory in core wasm, found ${exportedMemories.length}`,
     );
   }
+}
+
+const BUILD_ID_SECTION = "tinybrowser:build-id";
+
+function unsignedLeb128(value: number): number[] {
+  const bytes: number[] = [];
+  let remaining = value;
+  do {
+    let byte = remaining & 0x7f;
+    remaining >>>= 7;
+    if (remaining !== 0) byte |= 0x80;
+    bytes.push(byte);
+  } while (remaining !== 0);
+  return bytes;
+}
+
+// https://webassembly.github.io/spec/core/binary/modules.html#custom-section
+function customSection(name: string, payload: Uint8Array): Uint8Array {
+  const nameBytes = new TextEncoder().encode(name);
+  const content = [
+    ...unsignedLeb128(nameBytes.byteLength),
+    ...nameBytes,
+    ...payload,
+  ];
+  return Uint8Array.from([0x00, ...unsignedLeb128(content.length), ...content]);
+}
+
+function stampBuildId(corePath: string): string {
+  const core = readFileSync(corePath);
+  const existing = WebAssembly.Module.customSections(
+    new WebAssembly.Module(core),
+    BUILD_ID_SECTION,
+  );
+  if (existing.length !== 0) {
+    throw new Error(`build-wasm: ${corePath} already has a ${BUILD_ID_SECTION} section`);
+  }
+  const digest = createHash("sha256").update(core).digest();
+  writeFileSync(
+    corePath,
+    Buffer.concat([core, customSection(BUILD_ID_SECTION, digest)]),
+  );
+  const stamped = WebAssembly.Module.customSections(
+    new WebAssembly.Module(readFileSync(corePath)),
+    BUILD_ID_SECTION,
+  );
+  const [section] = stamped;
+  if (
+    stamped.length !== 1 ||
+    section === undefined ||
+    !Buffer.from(section).equals(digest)
+  ) {
+    throw new Error(`build-wasm: ${BUILD_ID_SECTION} section did not round-trip`);
+  }
+  return digest.toString("hex");
 }
 
 function firstExisting(candidates: Array<string | undefined>): string | undefined {
@@ -262,6 +317,8 @@ if (!existsSync(componentPath)) {
     }
 
     verifyCoreWasmSurface(join(WASM_DIR, "tinybrowser.core.wasm"));
+    const buildId = stampBuildId(join(WASM_DIR, "tinybrowser.core.wasm"));
+    console.log(`build-wasm: build id ${buildId}`);
 
     const entrySize = statSync(join(WASM_DIR, "tinybrowser.js")).size;
     const coreSize = statSync(join(WASM_DIR, "tinybrowser.core.wasm")).size;

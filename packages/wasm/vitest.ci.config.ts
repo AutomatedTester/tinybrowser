@@ -9,6 +9,7 @@ export default mergeConfig(
       exclude: [
         "test/live-wasm.test.ts",
         "test/live-bidi-wasm.test.ts",
+        "test/live-snapshot-wasm.test.ts",
       ],
     },
   }),

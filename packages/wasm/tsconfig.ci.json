@@ -3,6 +3,8 @@
   "exclude": [
     "test/live-harness.ts",
     "test/live-wasm.test.ts",
-    "test/live-bidi-wasm.test.ts"
+    "test/live-bidi-wasm.test.ts",
+    "test/live-snapshot-wasm.test.ts",
+    "examples/**"
   ]
 }

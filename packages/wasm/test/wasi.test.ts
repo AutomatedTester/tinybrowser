@@ -1,11 +1,13 @@
 import { describe, test, expect } from "vitest";
 
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as TestClock from "effect/testing/TestClock";
 
 import {
   createMinimalWasi,
+  GuestClock,
   WASI_IMPORT_NAMES,
   Wasi,
   WasiExitError,
@@ -105,14 +107,12 @@ describe("minimal WASI", () => {
     const result = await Effect.runPromise(
       Effect.gen(function* () {
         const wasi = yield* Wasi;
+        const imports = wasi.makeImports(new GuestClock(yield* Clock.Clock));
         yield* TestClock.adjust("1250 millis");
         return {
-          wall: fn(
-            iface(wasi.imports, "wasi:clocks/wall-clock"),
-            "now",
-          )(),
+          wall: fn(iface(imports, "wasi:clocks/wall-clock"), "now")(),
           monotonic: fn(
-            iface(wasi.imports, "wasi:clocks/monotonic-clock"),
+            iface(imports, "wasi:clocks/monotonic-clock"),
             "now",
           )(),
         };

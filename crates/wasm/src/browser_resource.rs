@@ -1,9 +1,9 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use browser::PromptHandler;
 use browser::{
-    Browser, BrowserHandle, BrowserOptions, EmbeddedCarrier, ExtensionId, ExtensionInstallSource,
+    Browser, BrowserOptions, EmbeddedCarrier, ExtensionId, ExtensionInstallSource,
     ExtensionSourceKind, GrantedPermissions, InstallLifetime, MatchPattern, Permission, Profile,
     ProfilePersistence, RendererCallPolicy, ServiceWorkerIdleTimeout, TabId, TransportConfig,
     TransportOnlyOption,
@@ -12,55 +12,41 @@ use logging::Level;
 use net::{IdentitySpec, UserAgent, ValidIdentity};
 
 use crate::bindings::exports::tinybrowser::browser::engine::{
-    BrowserOptions as WireBrowserOptions, CdpSession as ExportCdpSession, ExtensionAction,
-    ExtensionGrant, ExtensionInstallError as WireExtensionInstallError, ExtensionSource,
-    FetchError, FetchResponse, GuestBrowser, InstallLifetime as WireInstallLifetime,
-    InstalledExtension, PrepareSnapshotOptions, SnapshotError, SnapshotManifest,
-    UserContext as ExportUserContext, UserContextOptions as WireUserContextOptions,
-    WebdriverCore as ExportWebdriverCore,
+    BindError, BrowserOptions as WireBrowserOptions, CdpSession as ExportCdpSession,
+    ExtensionAction, ExtensionGrant, ExtensionInstallError as WireExtensionInstallError,
+    ExtensionSource, FetchError, FetchResponse, GuestBrowser,
+    InstallLifetime as WireInstallLifetime, InstalledExtension, PrepareSnapshotOptions,
+    SnapshotError, SnapshotManifest, UserContext as ExportUserContext,
+    UserContextOptions as WireUserContextOptions, WebdriverCore as ExportWebdriverCore,
 };
 use crate::bindings::tinybrowser::browser::types::IdentitySpec as WireIdentitySpec;
 use crate::bindings::tinybrowser::browser::types::{
     ExtensionFiles, ExtensionGrantLists, ExtensionMissingPermissions,
     FileReadError as WireFileReadError, WebsocketMessage, WebsocketOpen,
 };
-use crate::context::UserContext;
-use crate::exchange::lock;
-use crate::host_files::HostFiles;
+use crate::context::{ContextState, UserContextBinding};
 use crate::host_transport::HostTransport;
 use crate::protocol::{CdpSession, WebdriverCore};
 use crate::runtime;
-use crate::snapshot::{self, LiveBrowser, OpenResources};
+use crate::snapshot::{self, LiveBrowser};
 
 const SURFACE: &str = "wasm";
-const FROZEN_ERROR: &str = "browser is frozen for snapshot";
 
 pub(crate) struct BrowserResource {
-    state: Mutex<Option<LiveBrowser>>,
+    live: Arc<LiveBrowser>,
 }
 
 impl BrowserResource {
-    pub(crate) fn from_live(live: LiveBrowser) -> Self {
-        Self {
-            state: Mutex::new(Some(live)),
-        }
+    pub(crate) const fn from_live(live: Arc<LiveBrowser>) -> Self {
+        Self { live }
     }
+}
 
-    fn live_handle(&self) -> Result<BrowserHandle, String> {
-        lock(&self.state)
-            .as_ref()
-            .map(|live| live.handle.clone())
-            .ok_or_else(|| FROZEN_ERROR.to_owned())
-    }
-
-    fn live_transport(&self) -> Option<Arc<HostTransport>> {
-        lock(&self.state)
-            .as_ref()
-            .map(|live| Arc::clone(&live.transport))
-    }
-
-    fn live_files(&self) -> Option<HostFiles> {
-        lock(&self.state).as_ref().map(|live| live.files.clone())
+fn ensure_thawed() -> Result<(), String> {
+    if runtime::is_frozen() {
+        Err(runtime::FROZEN_ERROR.to_owned())
+    } else {
+        Ok(())
     }
 }
 
@@ -273,43 +259,31 @@ impl GuestBrowser for BrowserResource {
         runtime::drive_sync(browser.handle().ensure_renderer_ready())
             .map_err(|_| "the renderer did not settle without host input".to_owned())?
             .map_err(|error| error.to_string())?;
-        let handle = browser.handle().clone();
-        Ok(Self::from_live(LiveBrowser {
-            browser,
-            handle,
-            transport,
-            files: HostFiles::new(),
-            open_resources: Arc::new(OpenResources::new()),
-            font_family_count: 0,
-        }))
+        Ok(Self::from_live(LiveBrowser::new(browser, transport)))
     }
 
     fn create_user_context(
         &self,
         options: WireUserContextOptions,
     ) -> Result<ExportUserContext, String> {
-        let (browser, open_resources) = {
-            let slot = lock(&self.state);
-            let live = slot.as_ref().ok_or_else(|| FROZEN_ERROR.to_owned())?;
-            (live.handle.clone(), Arc::clone(&live.open_resources))
-        };
         let identity = options.identity.map(crate::identity::valid).transpose()?;
-        let context = UserContext::open(browser, identity, options.time_zone, open_resources)?;
-        Ok(ExportUserContext::new(context))
+        let context = ContextState::open(self.live.handle.clone(), identity, options.time_zone)?;
+        self.live.registry.insert_context(Arc::clone(&context));
+        Ok(ExportUserContext::new(UserContextBinding::new(
+            context,
+            Arc::clone(&self.live.registry),
+        )))
     }
 
     fn create_cdp_session(&self, target_tab: Option<u64>) -> Result<ExportCdpSession, String> {
-        let (browser, transport, files, guard) = {
-            let slot = lock(&self.state);
-            let live = slot.as_ref().ok_or_else(|| FROZEN_ERROR.to_owned())?;
-            (
-                live.handle.clone(),
-                Arc::clone(&live.transport),
-                live.files.clone(),
-                live.open_resources.track_cdp_session(),
-            )
-        };
-        let session = CdpSession::new(browser, transport, files, target_tab, guard)?;
+        ensure_thawed()?;
+        let session = CdpSession::new(
+            self.live.handle.clone(),
+            Arc::clone(&self.live.transport),
+            self.live.files.clone(),
+            target_tab,
+            self.live.sessions.track_cdp(),
+        )?;
         Ok(ExportCdpSession::new(session))
     }
 
@@ -317,17 +291,14 @@ impl GuestBrowser for BrowserResource {
         &self,
         ws_base_url: Option<String>,
     ) -> Result<ExportWebdriverCore, String> {
-        let (browser, transport, files, guard) = {
-            let slot = lock(&self.state);
-            let live = slot.as_ref().ok_or_else(|| FROZEN_ERROR.to_owned())?;
-            (
-                live.handle.clone(),
-                Arc::clone(&live.transport),
-                live.files.clone(),
-                live.open_resources.track_webdriver_session(),
-            )
-        };
-        let core = WebdriverCore::new(browser, transport, files, ws_base_url, guard);
+        ensure_thawed()?;
+        let core = WebdriverCore::new(
+            self.live.handle.clone(),
+            Arc::clone(&self.live.transport),
+            self.live.files.clone(),
+            ws_base_url,
+            self.live.sessions.track_webdriver(),
+        );
         Ok(ExportWebdriverCore::new(core))
     }
 
@@ -336,9 +307,7 @@ impl GuestBrowser for BrowserResource {
         source: ExtensionSource,
         grant: ExtensionGrant,
     ) -> Result<String, WireExtensionInstallError> {
-        let handle = self
-            .live_handle()
-            .map_err(WireExtensionInstallError::InvalidPackage)?;
+        let handle = &self.live.handle;
         let source = extension_source(source).map_err(WireExtensionInstallError::InvalidPackage)?;
         let installed = match grant {
             ExtensionGrant::Declared => runtime::drive_sync(
@@ -363,7 +332,8 @@ impl GuestBrowser for BrowserResource {
     }
 
     fn uninstall_extension(&self, id: String) -> Result<(), String> {
-        let handle = self.live_handle()?;
+        ensure_thawed()?;
+        let handle = &self.live.handle;
         let id = extension_id(&id)?;
         handle
             .uninstall_extension(id)
@@ -371,10 +341,8 @@ impl GuestBrowser for BrowserResource {
     }
 
     fn extensions(&self) -> Vec<InstalledExtension> {
-        let Ok(handle) = self.live_handle() else {
-            return Vec::new();
-        };
-        handle
+        self.live
+            .handle
             .extensions()
             .into_iter()
             .map(|extension| InstalledExtension {
@@ -393,7 +361,7 @@ impl GuestBrowser for BrowserResource {
         id: String,
         tab: Option<u64>,
     ) -> Result<ExtensionAction, String> {
-        let handle = self.live_handle()?;
+        let handle = &self.live.handle;
         let id = extension_id(&id)?;
         if handle
             .extensions()
@@ -416,26 +384,18 @@ impl GuestBrowser for BrowserResource {
     }
 
     fn register_font(&self, data: Vec<u8>) -> u32 {
-        let Ok(handle) = self.live_handle() else {
-            return 0;
-        };
         let count = renderer::Fonts::system().register_fallback_font(data.clone());
         if count == 0 {
             return 0;
         }
-        let _ = handle.register_font(data);
+        let _ = self.live.handle.register_font(data);
         let added = u32::try_from(count).unwrap_or(u32::MAX);
-        if let Some(live) = lock(&self.state).as_mut() {
-            live.font_family_count = live.font_family_count.saturating_add(added);
-        }
+        self.live.add_font_families(added);
         added
     }
 
     fn complete_fetch(&self, id: u64, outcome: Result<FetchResponse, FetchError>) -> bool {
-        let Some(transport) = self.live_transport() else {
-            return false;
-        };
-        if !transport.complete(id, outcome) {
+        if !self.live.transport.complete(id, outcome) {
             return false;
         }
         let _ = runtime::pump();
@@ -448,10 +408,7 @@ impl GuestBrowser for BrowserResource {
         id: u64,
         outcome: Result<Vec<(String, Vec<u8>)>, WireFileReadError>,
     ) -> bool {
-        let Some(files) = self.live_files() else {
-            return false;
-        };
-        if !files.complete_files(id, outcome) {
+        if !self.live.files.complete_files(id, outcome) {
             return false;
         }
         let _ = runtime::pump();
@@ -464,10 +421,7 @@ impl GuestBrowser for BrowserResource {
         id: u64,
         outcome: Result<ExtensionFiles, WireFileReadError>,
     ) -> bool {
-        let Some(files) = self.live_files() else {
-            return false;
-        };
-        if !files.complete_extension(id, outcome) {
+        if !self.live.files.complete_extension(id, outcome) {
             return false;
         }
         let _ = runtime::pump();
@@ -476,10 +430,7 @@ impl GuestBrowser for BrowserResource {
 
     // https://websockets.spec.whatwg.org/#websocket-opening-handshake
     fn complete_websocket(&self, id: u64, outcome: Result<WebsocketOpen, FetchError>) -> bool {
-        let Some(transport) = self.live_transport() else {
-            return false;
-        };
-        if !transport.complete_websocket(id, outcome) {
+        if !self.live.transport.complete_websocket(id, outcome) {
             return false;
         }
         let _ = runtime::pump();
@@ -488,10 +439,7 @@ impl GuestBrowser for BrowserResource {
 
     // https://websockets.spec.whatwg.org/#receiving-a-message
     fn receive_websocket(&self, id: u64, message: WebsocketMessage) -> bool {
-        let Some(transport) = self.live_transport() else {
-            return false;
-        };
-        if !transport.receive_websocket(id, message) {
+        if !self.live.transport.receive_websocket(id, message) {
             return false;
         }
         let _ = runtime::pump();
@@ -500,10 +448,11 @@ impl GuestBrowser for BrowserResource {
 
     // https://websockets.spec.whatwg.org/#close-handshake
     fn closed_websocket(&self, id: u64, clean: bool, code: u16, reason: String) -> bool {
-        let Some(transport) = self.live_transport() else {
-            return false;
-        };
-        if !transport.closed_websocket(id, clean, code, reason) {
+        if !self
+            .live
+            .transport
+            .closed_websocket(id, clean, code, reason)
+        {
             return false;
         }
         let _ = runtime::pump();
@@ -511,24 +460,15 @@ impl GuestBrowser for BrowserResource {
     }
 
     fn step(&self) -> Option<u64> {
-        if lock(&self.state).is_none() {
-            return None;
-        }
         runtime::step_all()
     }
 
     fn cdp_json_version(&self, ws_host: String) -> String {
-        let Ok(handle) = self.live_handle() else {
-            return "{}".to_owned();
-        };
-        crate::protocol::cdp_json_version(&handle, &ws_host)
+        crate::protocol::cdp_json_version(&self.live.handle, &ws_host)
     }
 
     fn cdp_json_list(&self, ws_host: String) -> String {
-        let Ok(handle) = self.live_handle() else {
-            return "[]".to_owned();
-        };
-        crate::protocol::cdp_json_list(&handle, &ws_host)
+        crate::protocol::cdp_json_list(&self.live.handle, &ws_host)
     }
 
     fn cdp_json_protocol(&self) -> String {
@@ -539,18 +479,38 @@ impl GuestBrowser for BrowserResource {
         &self,
         options: PrepareSnapshotOptions,
     ) -> Result<SnapshotManifest, SnapshotError> {
-        snapshot::prepare(&self.state, options)
+        snapshot::prepare(&self.live, options)
     }
 
     fn unfreeze_snapshot(&self) -> Result<(), SnapshotError> {
-        snapshot::unfreeze(&self.state)
+        snapshot::unfreeze(&self.live)
+    }
+
+    fn user_context_ids(&self) -> Vec<String> {
+        self.live.registry.context_ids()
+    }
+
+    fn bind_user_context(&self, id: String) -> Result<ExportUserContext, BindError> {
+        if runtime::is_frozen() {
+            return Err(BindError::Frozen);
+        }
+        let context = self
+            .live
+            .registry
+            .context(&id)
+            .ok_or(BindError::NoSuchUserContext(id))?;
+        Ok(ExportUserContext::new(UserContextBinding::new(
+            context,
+            Arc::clone(&self.live.registry),
+        )))
     }
 }
 
 impl Drop for BrowserResource {
     fn drop(&mut self) {
-        if let Some(live) = lock(&self.state).take() {
-            let _ = runtime::drive_sync(live.browser.close());
+        snapshot::discard(&self.live);
+        if let Some(browser) = self.live.take_browser() {
+            let _ = runtime::drive_sync(browser.close());
         }
     }
 }

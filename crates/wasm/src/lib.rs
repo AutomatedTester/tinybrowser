@@ -8,6 +8,7 @@ mod identity;
 mod input;
 mod log_sink;
 mod protocol;
+mod registry;
 mod runtime;
 mod snapshot;
 mod tab;
@@ -35,16 +36,16 @@ use crate::bindings::exports::tinybrowser::browser::engine::{
     RestoreSnapshotOptions, SnapshotError, StorageEntry,
 };
 use crate::browser_resource::BrowserResource;
-use crate::context::UserContext;
+use crate::context::UserContextBinding;
 use crate::protocol::{CdpSession, WebdriverCore};
-use crate::tab::Tab;
+use crate::tab::TabBinding;
 
 struct Component;
 
 impl Guest for Component {
     type Browser = BrowserResource;
-    type UserContext = UserContext;
-    type Tab = Tab;
+    type UserContext = UserContextBinding;
+    type Tab = TabBinding;
     type CdpSession = CdpSession;
     type WebdriverCore = WebdriverCore;
 

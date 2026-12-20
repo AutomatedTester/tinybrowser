@@ -16,7 +16,7 @@ use crate::exchange::lock;
 use crate::host_files::HostFiles;
 use crate::host_transport::HostTransport;
 use crate::runtime;
-use crate::snapshot::ResourceGuard;
+use crate::snapshot::SessionGuard;
 
 // https://w3c.github.io/webdriver/#nodes — the core answers pending Classic commands, so poll while a host exchange is outstanding.
 const PENDING_POLL_MILLIS: u64 = 20;
@@ -67,7 +67,7 @@ pub(crate) struct CdpSession {
     outbound: Arc<Mutex<Vec<String>>>,
     transport: Arc<HostTransport>,
     _task: rt::JoinHandle<()>,
-    _guard: ResourceGuard,
+    _guard: SessionGuard,
 }
 
 impl CdpSession {
@@ -117,7 +117,7 @@ impl CdpSession {
         transport: Arc<HostTransport>,
         files: HostFiles,
         target_tab: Option<u64>,
-        guard: ResourceGuard,
+        guard: SessionGuard,
     ) -> Result<Self, String> {
         let tab: Option<TabHandle> = match target_tab {
             Some(raw) => Some(
@@ -184,7 +184,7 @@ pub(crate) struct WebdriverCore {
     state: Mutex<WebdriverState>,
     outbound: Arc<Mutex<Vec<WebdriverOutbound>>>,
     transport: Arc<HostTransport>,
-    _guard: ResourceGuard,
+    _guard: SessionGuard,
 }
 
 impl WebdriverCore {
@@ -193,7 +193,7 @@ impl WebdriverCore {
         transport: Arc<HostTransport>,
         files: HostFiles,
         ws_base_url: Option<String>,
-        guard: ResourceGuard,
+        guard: SessionGuard,
     ) -> Self {
         let core = Core::new(
             browser,

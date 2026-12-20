@@ -4161,6 +4161,7 @@ dependencies = [
  "browser",
  "bytes",
  "cdp",
+ "getrandom",
  "logging",
  "net",
  "renderer",
