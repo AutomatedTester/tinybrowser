@@ -2239,8 +2239,9 @@ impl Session {
             NetworkEvent::ResponseCompleted { .. } => {
                 self.push_response_completed(&mut messages, event, timestamp);
             }
-            // https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#event-authRequired
-            NetworkEvent::AuthRequired { .. } => {}
+            NetworkEvent::AuthRequired { .. } => {
+                self.push_auth_required(&mut messages, event);
+            }
             NetworkEvent::FetchError {
                 request_id,
                 tab,
@@ -2296,11 +2297,7 @@ impl Session {
         let frame_id = protocol::page::FrameId(cdp_frame_id(tab_id, frame));
         let resource_type = resource_type_of(resource_type);
         let request = network_request(url.clone(), method, headers);
-        let owned_fetch = is_blocked
-            && self
-                .fetch_intercepts
-                .get(&tab_id)
-                .is_some_and(|mine| intercepts.iter().any(|id| mine.contains(id)));
+        let owned_fetch = self.owns_fetch_pause(tab_id, is_blocked, &intercepts);
         let sessions = self.sessions_for_tab(tab_id);
         if owned_fetch {
             let event = protocol::fetch::RequestPausedEvent {
@@ -2360,11 +2357,7 @@ impl Session {
         else {
             return;
         };
-        let owned_fetch = is_blocked
-            && self
-                .fetch_intercepts
-                .get(&tab_id)
-                .is_some_and(|mine| intercepts.iter().any(|id| mine.contains(id)));
+        let owned_fetch = self.owns_fetch_pause(tab_id, is_blocked, &intercepts);
         if !owned_fetch {
             return;
         }
@@ -2388,6 +2381,58 @@ impl Session {
         for sess in self.sessions_for_tab(tab_id) {
             push_event(messages, sess.as_deref(), &event);
         }
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#event-authRequired
+    fn push_auth_required(&self, messages: &mut Vec<Value>, event: NetworkEvent) {
+        let NetworkEvent::AuthRequired {
+            request_id,
+            tab: Some(tab_id),
+            frame,
+            url,
+            method,
+            request_headers,
+            resource_type,
+            challenge,
+            challenger_origin,
+            is_blocked,
+            intercepts,
+            ..
+        } = event
+        else {
+            return;
+        };
+        if !self.owns_fetch_pause(tab_id, is_blocked, &intercepts) {
+            return;
+        }
+        let event = protocol::fetch::AuthRequiredEvent {
+            request_id: fetch_request_id(request_id),
+            request: network_request(url, method, request_headers),
+            frame_id: protocol::page::FrameId(cdp_frame_id(tab_id, frame)),
+            resource_type: resource_type_of(resource_type),
+            auth_challenge: protocol::fetch::AuthChallenge {
+                source: Some(protocol::fetch::AuthChallengeSource::Server),
+                origin: challenger_origin,
+                scheme: challenge.scheme,
+                realm: challenge.realm,
+            },
+        };
+        for sess in self.sessions_for_tab(tab_id) {
+            push_event(messages, sess.as_deref(), &event);
+        }
+    }
+
+    fn owns_fetch_pause(
+        &self,
+        tab_id: TabId,
+        is_blocked: bool,
+        intercepts: &[InterceptId],
+    ) -> bool {
+        is_blocked
+            && self
+                .fetch_intercepts
+                .get(&tab_id)
+                .is_some_and(|mine| intercepts.iter().any(|id| mine.contains(id)))
     }
 
     fn push_response_completed(
@@ -4190,6 +4235,10 @@ mod tests {
     const ONE_PIXEL_GIF: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff\
 !\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
 
+    const PROTECTED_PATH: &str = "/protected";
+    const PROTECTED_REALM: &str = "tiny";
+    const PROTECTED_AUTHORIZATION: &str = "Basic dXNlcjpwYXNz";
+
     async fn serve(routes: Vec<(&'static str, &'static str, &'static [u8])>) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -4211,10 +4260,23 @@ mod tests {
                     let route = routes.iter().find(|(name, _, _)| *name == path).copied();
                     let (_, content_type, body) =
                         route.unwrap_or(("", "text/plain", b"missing".as_slice()));
-                    let head = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
+                    let authorized = request.lines().any(|line| {
+                        line.split_once(':').is_some_and(|(name, value)| {
+                            name.eq_ignore_ascii_case("authorization")
+                                && value.trim() == PROTECTED_AUTHORIZATION
+                        })
+                    });
+                    let head = if path == PROTECTED_PATH && !authorized {
+                        format!(
+                            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"{PROTECTED_REALM}\"\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                    } else {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                    };
                     let _ = socket.write_all(head.as_bytes()).await;
                     let _ = socket.write_all(body).await;
                     let _ = socket.shutdown().await;
@@ -4290,6 +4352,7 @@ mod tests {
                     FRAME_PAGE.as_bytes(),
                 ),
                 ("/pixel.gif", "image/gif", ONE_PIXEL_GIF),
+                (PROTECTED_PATH, "text/plain", b"granted"),
             ])
             .await;
             let browser = test_browser();
@@ -4776,6 +4839,145 @@ mod tests {
             json!({"requestId": request_id}),
         )
         .await;
+        page.close().await;
+    }
+
+    async fn pause_protected_fetch(page: &mut TestPage) -> Value {
+        page.send(
+            30,
+            "Fetch.enable",
+            json!({"patterns": [{"urlPattern": "*/protected"}], "handleAuthRequests": true}),
+        )
+        .await;
+        page.send(
+            31,
+            "Runtime.evaluate",
+            json!({
+                "expression": "window.outcome = fetch('/protected').then(async (r) => `${r.status} ${await r.text()}`), 0",
+            }),
+        )
+        .await;
+        page.collect("Fetch.requestPaused", |message| {
+            message.get("method").and_then(Value::as_str) == Some("Fetch.requestPaused")
+        })
+        .await;
+        let request_id = event(&page.log, "Fetch.requestPaused")["params"]["requestId"].clone();
+        page.send(
+            32,
+            "Fetch.continueWithAuth",
+            json!({"requestId": request_id, "authChallengeResponse": {"response": "Default"}}),
+        )
+        .await;
+        assert_eq!(
+            reply(&page.log, 32)["error"]["message"],
+            json!("authChallengeResponse not expected.")
+        );
+        page.send(
+            33,
+            "Fetch.continueRequest",
+            json!({"requestId": request_id}),
+        )
+        .await;
+        assert_eq!(reply(&page.log, 33)["result"], json!({}));
+        page.collect("Fetch.authRequired", |message| {
+            message.get("method").and_then(Value::as_str) == Some("Fetch.authRequired")
+        })
+        .await;
+        event(&page.log, "Fetch.authRequired").clone()
+    }
+
+    async fn fetch_outcome(page: &mut TestPage, id: u64) -> Value {
+        page.send(
+            id,
+            "Runtime.evaluate",
+            json!({"expression": "window.outcome", "awaitPromise": true}),
+        )
+        .await;
+        page.collect("the fetch outcome", |message| {
+            message.get("id") == Some(&json!(id))
+        })
+        .await;
+        reply(&page.log, id)["result"]["result"]["value"].clone()
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#event-authRequired
+    #[tokio::test]
+    async fn fetch_auth_pauses_the_challenge_and_retries_with_credentials() {
+        let mut page = TestPage::open().await;
+        let paused = pause_protected_fetch(&mut page).await;
+        assert_eq!(
+            paused["params"]["authChallenge"],
+            json!({
+                "source": "Server",
+                "origin": page.origin,
+                "scheme": "Basic",
+                "realm": PROTECTED_REALM,
+            })
+        );
+        let request_id = paused["params"]["requestId"].clone();
+        page.send(
+            34,
+            "Fetch.fulfillRequest",
+            json!({"requestId": request_id, "responseCode": 200}),
+        )
+        .await;
+        assert_eq!(
+            reply(&page.log, 34)["error"]["message"],
+            json!("authChallengeResponse required.")
+        );
+        page.send(
+            35,
+            "Fetch.continueWithAuth",
+            json!({
+                "requestId": request_id,
+                "authChallengeResponse": {"response": "ProvideCredentials", "username": "user", "password": "pass"},
+            }),
+        )
+        .await;
+        assert_eq!(reply(&page.log, 35)["result"], json!({}));
+        assert_eq!(fetch_outcome(&mut page, 36).await, json!("200 granted"));
+        page.close().await;
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#type-AuthChallengeResponse
+    #[tokio::test]
+    async fn fetch_auth_default_and_cancel_deliver_the_challenge_response() {
+        for (id, response) in [(40, "Default"), (50, "CancelAuth")] {
+            let mut page = TestPage::open().await;
+            let paused = pause_protected_fetch(&mut page).await;
+            page.send(
+                id,
+                "Fetch.continueWithAuth",
+                json!({
+                    "requestId": paused["params"]["requestId"],
+                    "authChallengeResponse": {"response": response},
+                }),
+            )
+            .await;
+            assert_eq!(reply(&page.log, id)["result"], json!({}), "{response}");
+            assert_eq!(
+                fetch_outcome(&mut page, id + 1).await,
+                json!("401 granted"),
+                "{response}"
+            );
+            page.close().await;
+        }
+    }
+
+    // https://source.chromium.org/chromium/chromium/src/+/main:content/browser/devtools/protocol/fetch_handler.cc
+    #[tokio::test]
+    async fn fetch_enable_refuses_empty_patterns_with_auth_handling() {
+        let mut page = TestPage::open().await;
+        page.send(
+            30,
+            "Fetch.enable",
+            json!({"patterns": [], "handleAuthRequests": true}),
+        )
+        .await;
+        assert_eq!(
+            reply(&page.log, 30)["error"]["message"],
+            json!("Can't specify empty patterns with handleAuth set")
+        );
         page.close().await;
     }
 

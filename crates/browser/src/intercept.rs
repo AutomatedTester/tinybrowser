@@ -404,6 +404,8 @@ pub enum NetworkEvent {
         status_text: String,
         headers: Vec<(String, String)>,
         mime_type: String,
+        challenge: AuthChallenge,
+        challenger_origin: String,
         timestamp_ms: u64,
         is_blocked: bool,
         intercepts: Vec<InterceptId>,
@@ -836,6 +838,15 @@ impl NetworkBroker {
         })
     }
 
+    pub fn pending_intercept_phase(
+        &self,
+        owner: AutomationSessionId,
+        request_id: NetworkRequestId,
+    ) -> Result<InterceptPhase, InterceptResolveError> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        owned_pending_phase(&state, owner, request_id)
+    }
+
     pub fn resolve_intercept(
         &self,
         owner: AutomationSessionId,
@@ -843,18 +854,8 @@ impl NetworkBroker {
         decision: InterceptDecision,
     ) -> Result<(), InterceptResolveError> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(pending) = state.pending.get(&request_id) else {
-            return Err(InterceptResolveError::NotFound);
-        };
-        if !pending
-            .intercepts
-            .iter()
-            .any(|(_, rule_owner)| *rule_owner == owner)
-        {
-            return Err(InterceptResolveError::NotOwned);
-        }
-        let phase_ok = decision.allowed_in(pending.phase);
-        if !phase_ok {
+        let phase = owned_pending_phase(&state, owner, request_id)?;
+        if !decision.allowed_in(phase) {
             return Err(InterceptResolveError::WrongPhase);
         }
         if let Some(pending) = state.pending.remove(&request_id) {
@@ -1247,12 +1248,14 @@ impl NetworkBroker {
         eligibility: AuthPromptEligibility,
     ) -> AuthOutcome {
         // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
-        if resp.status != 401
-            || !eligibility.prompts()
-            || extract_auth_challenges(resp.status, &resp.headers).is_none_or(|c| c.is_empty())
-        {
+        if resp.status != 401 || !eligibility.prompts() {
             return AuthOutcome::Deliver;
         }
+        let Some(challenge) = extract_auth_challenges(resp.status, &resp.headers)
+            .and_then(|challenges| challenges.into_iter().next())
+        else {
+            return AuthOutcome::Deliver;
+        };
         loop {
             let (matching, rx) = self.block_for_auth(req, &resp.url);
             let is_blocked = !matching.is_empty();
@@ -1276,6 +1279,8 @@ impl NetworkBroker {
                 status_text: resp.status_text.clone(),
                 headers: resp.headers.clone(),
                 mime_type: resp.mime_type.clone(),
+                challenge: challenge.clone(),
+                challenger_origin: resp.url.origin().ascii_serialization(),
                 timestamp_ms: now_millis(),
                 is_blocked,
                 intercepts: matching,
@@ -1379,6 +1384,24 @@ pub enum InterceptResolveError {
     NotFound,
     NotOwned,
     WrongPhase,
+}
+
+fn owned_pending_phase(
+    state: &BrokerState,
+    owner: AutomationSessionId,
+    request_id: NetworkRequestId,
+) -> Result<InterceptPhase, InterceptResolveError> {
+    let Some(pending) = state.pending.get(&request_id) else {
+        return Err(InterceptResolveError::NotFound);
+    };
+    if !pending
+        .intercepts
+        .iter()
+        .any(|(_, rule_owner)| *rule_owner == owner)
+    {
+        return Err(InterceptResolveError::NotOwned);
+    }
+    Ok(pending.phase)
 }
 
 #[must_use]

@@ -2941,6 +2941,70 @@ pub mod fetch {
         }
     }
 
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#method-continueWithAuth>
+    #[derive(Clone)]
+    pub struct ContinueWithAuthParams {
+        pub request_id: RequestId,
+        pub auth_challenge_response: AuthChallengeResponse,
+    }
+
+    impl crate::FromValue for ContinueWithAuthParams {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                request_id: crate::req_parse(map, "requestId")?,
+                auth_challenge_response: crate::req_parse(map, "authChallengeResponse")?,
+            })
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#type-AuthChallengeResponse>
+    #[derive(Clone)]
+    pub struct AuthChallengeResponse {
+        pub response: AuthChallengeResponseResponse,
+        pub username: Option<String>,
+        pub password: Option<String>,
+    }
+
+    impl crate::FromValue for AuthChallengeResponse {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            let map = crate::as_object(value)?;
+            Ok(Self {
+                response: crate::req_parse(map, "response")?,
+                username: crate::opt_parse(map, "username")?,
+                password: crate::opt_parse(map, "password")?,
+            })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+    pub enum AuthChallengeResponseResponse {
+        Default,
+        CancelAuth,
+        ProvideCredentials,
+    }
+
+    impl crate::FromValue for AuthChallengeResponseResponse {
+        fn from_value(value: &serde_json::Value) -> Result<Self, crate::ParseError> {
+            match crate::as_str(value)? {
+                "Default" => Ok(Self::Default),
+                "CancelAuth" => Ok(Self::CancelAuth),
+                "ProvideCredentials" => Ok(Self::ProvideCredentials),
+                _ => Err(crate::err("invalid AuthChallengeResponseResponse")),
+            }
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#method-continueWithAuth>
+    #[derive(Clone)]
+    pub struct ContinueWithAuthResult {}
+
+    impl crate::ToValue for ContinueWithAuthResult {
+        fn to_value(&self) -> serde_json::Value {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#method-disable>
     #[derive(Clone)]
     pub struct DisableParams {}
@@ -3087,6 +3151,63 @@ pub mod fetch {
         }
     }
 
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#event-authRequired>
+    #[derive(Clone)]
+    pub struct AuthRequiredEvent {
+        pub request_id: RequestId,
+        pub request: super::network::Request,
+        pub frame_id: super::page::FrameId,
+        pub resource_type: super::network::ResourceType,
+        pub auth_challenge: AuthChallenge,
+    }
+
+    impl crate::ToValue for AuthRequiredEvent {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_val(&mut map, "requestId", &self.request_id);
+            crate::put_val(&mut map, "request", &self.request);
+            crate::put_val(&mut map, "frameId", &self.frame_id);
+            crate::put_val(&mut map, "resourceType", &self.resource_type);
+            crate::put_val(&mut map, "authChallenge", &self.auth_challenge);
+            serde_json::Value::Object(map)
+        }
+    }
+
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#type-AuthChallenge>
+    #[derive(Clone)]
+    pub struct AuthChallenge {
+        pub source: Option<AuthChallengeSource>,
+        pub origin: String,
+        pub scheme: String,
+        pub realm: String,
+    }
+
+    impl crate::ToValue for AuthChallenge {
+        fn to_value(&self) -> serde_json::Value {
+            let mut map = serde_json::Map::new();
+            crate::put_opt(&mut map, "source", self.source.as_ref());
+            crate::put_val(&mut map, "origin", &self.origin);
+            crate::put_val(&mut map, "scheme", &self.scheme);
+            crate::put_val(&mut map, "realm", &self.realm);
+            serde_json::Value::Object(map)
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+    pub enum AuthChallengeSource {
+        Server,
+        Proxy,
+    }
+
+    impl crate::ToValue for AuthChallengeSource {
+        fn to_value(&self) -> serde_json::Value {
+            crate::str_value(match self {
+                Self::Server => "Server",
+                Self::Proxy => "Proxy",
+            })
+        }
+    }
+
     /// <https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#event-requestPaused>
     #[derive(Clone)]
     pub struct RequestPausedEvent {
@@ -3127,6 +3248,8 @@ pub mod fetch {
         ContinueRequest(ContinueRequestParams),
         /// <https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#method-continueResponse>
         ContinueResponse(ContinueResponseParams),
+        /// <https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#method-continueWithAuth>
+        ContinueWithAuth(ContinueWithAuthParams),
         /// <https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#method-disable>
         Disable(DisableParams),
         /// <https://chromedevtools.github.io/devtools-protocol/tot/Fetch/#method-enable>
@@ -3145,6 +3268,7 @@ pub mod fetch {
             match name {
                 "continueRequest" => params_of(params).map(Self::ContinueRequest),
                 "continueResponse" => params_of(params).map(Self::ContinueResponse),
+                "continueWithAuth" => params_of(params).map(Self::ContinueWithAuth),
                 "disable" => params_of(params).map(Self::Disable),
                 "enable" => params_of(params).map(Self::Enable),
                 "failRequest" => params_of(params).map(Self::FailRequest),
@@ -9988,6 +10112,11 @@ impl Method for fetch::ContinueResponseParams {
     type Result = fetch::ContinueResponseResult;
 }
 
+impl Method for fetch::ContinueWithAuthParams {
+    const NAME: &'static str = "Fetch.continueWithAuth";
+    type Result = fetch::ContinueWithAuthResult;
+}
+
 impl Method for fetch::DisableParams {
     const NAME: &'static str = "Fetch.disable";
     type Result = fetch::DisableResult;
@@ -10395,6 +10524,10 @@ impl Method for tracing::EndParams {
 
 impl Event for css::StyleSheetAddedEvent {
     const METHOD: &'static str = "CSS.styleSheetAdded";
+}
+
+impl Event for fetch::AuthRequiredEvent {
+    const METHOD: &'static str = "Fetch.authRequired";
 }
 
 impl Event for fetch::RequestPausedEvent {
