@@ -314,7 +314,6 @@ const __tbStartStreamTransfer = (stream, port) => {
 };
 
 // https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializewithtransfer
-// https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializewithtransfer
 const __tbEncode = (value, transfer, sourcePort) => {
   host.__tbBeginSharedSerialization();
   let encoded;

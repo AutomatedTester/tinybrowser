@@ -632,7 +632,7 @@ interface engine {
         abort-pending,
     }
 
-    /// https://tc39.es/ecma262/#sec-math.random
+    /// https://tc39.es/ecma262/#sec-math.random — reseeds Math.random() only; crypto.getRandomValues() always reads wasi:random
     variant rng-restore-policy {
         keep-frozen,
         reseed-from-host,

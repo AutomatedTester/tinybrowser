@@ -40,6 +40,7 @@ export const ClockRestorePolicySchema = Schema.Union([
 ]);
 export type ClockRestorePolicy = typeof ClockRestorePolicySchema.Type;
 
+// https://tc39.es/ecma262/#sec-math.random — reseeds Math.random() only; crypto.getRandomValues() always reads host entropy
 export const RngRestorePolicySchema = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("keep-frozen"),

@@ -86,7 +86,6 @@ pub enum EmulationUpdate {
     // https://w3c.github.io/webdriver-bidi/#command-emulation-setMediaFeaturesOverride
     MediaFeatures(Option<MediaFeatures>),
     // https://w3c.github.io/webdriver-bidi/#command-emulation-setTouchOverride
-    // https://w3c.github.io/webdriver-bidi/#command-emulation-setTouchOverride
     MaxTouchPoints(Option<u32>),
     // https://w3c.github.io/webdriver-bidi/#command-browser-setDownloadBehavior
     DownloadBehavior(Option<DownloadBehavior>),

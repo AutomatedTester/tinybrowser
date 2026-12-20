@@ -77,8 +77,6 @@ impl HostTransport {
     // https://fetch.spec.whatwg.org/#concept-fetch-terminate
     // https://websockets.spec.whatwg.org/#fail-the-websocket-connection
     // https://www.rfc-editor.org/rfc/rfc6455#section-7.4.1
-    // https://fetch.spec.whatwg.org/#concept-fetch-terminate
-    // https://websockets.spec.whatwg.org/#fail-the-websocket-connection
     pub(crate) fn abort_all(&self) {
         let aborted = self.fail_all_locally();
         for id in aborted.fetches {
