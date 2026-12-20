@@ -1110,6 +1110,7 @@ impl Session {
             | TabEvent::DocumentOpened
             | TabEvent::LoadStopped
             | TabEvent::NavigationFailed(_)
+            | TabEvent::FrameNavigationFailed { .. }
             | TabEvent::FrameDomContentLoaded { .. }
             | TabEvent::FrameLoad { .. }
             | TabEvent::Timer(_)

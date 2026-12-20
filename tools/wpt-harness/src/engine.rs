@@ -534,6 +534,7 @@ async fn open(tab: &TabHandle, run: &Run) -> Result<(), Failure> {
                 | TabEvent::FrameDetached { .. }
                 | TabEvent::FrameDomContentLoaded { .. }
                 | TabEvent::FrameLoad { .. }
+                | TabEvent::FrameNavigationFailed { .. }
                 | TabEvent::ExceptionThrown { .. }
                 | TabEvent::Timer(..)
                 | TabEvent::Fetch { .. }

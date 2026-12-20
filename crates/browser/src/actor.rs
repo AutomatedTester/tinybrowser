@@ -186,6 +186,10 @@ pub enum TabEvent {
         frame: FrameId,
         url: String,
     },
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationFailed
+    FrameNavigationFailed {
+        frame: FrameId,
+    },
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-exceptionThrown
     ExceptionThrown {
         frame: FrameId,
@@ -1979,12 +1983,19 @@ impl Tab {
         let resolved = self.resolve_url(url).map_err(|_| TabError::InvalidUrl {
             spec: url.to_owned(),
         })?;
-        self.renderer_request(RendererCommand::NavigateFrame {
-            frame,
-            url: resolved.to_string(),
-        })
-        .await
-        .and_then(reply_unit)
+        let result = self
+            .renderer_request(RendererCommand::NavigateFrame {
+                frame,
+                url: resolved.to_string(),
+            })
+            .await
+            .and_then(reply_unit);
+        // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationFailed
+        if matches!(result, Err(TabError::NavigationCanceled)) && frame != FrameId::MAIN {
+            self.record_event(TabEvent::FrameNavigationFailed { frame })
+                .await;
+        }
+        result
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
@@ -3106,6 +3117,15 @@ impl Tab {
         }
     }
 
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationFailed
+    async fn handle_frame_navigation_failed(&mut self, frame: FrameId) {
+        if frame != FrameId::MAIN {
+            self.history.discard_pending(frame);
+            self.record_event(TabEvent::FrameNavigationFailed { frame })
+                .await;
+        }
+    }
+
     async fn handle_browser_event(&mut self, frame: FrameId, event: &BrowserEvent) {
         match event {
             BrowserEvent::Navigated { url, outgoing_name } => {
@@ -3150,6 +3170,7 @@ impl Tab {
                 self.record_event(TabEvent::LoadStopped).await;
                 self.handle_load_stopped(frame).await;
             }
+            BrowserEvent::FrameNavigationFailed => self.handle_frame_navigation_failed(frame).await,
             // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-bindingCalled
             BrowserEvent::Binding { name, payload } => {
                 let event = TabEvent::Binding {

@@ -860,8 +860,8 @@ impl DialTask {
             let committed = commit_frame_load(
                 &self.tabs,
                 &self.site,
-                tab_id,
-                frame,
+                (tab_id, frame),
+                &self.request,
                 head,
                 self.assignment,
                 &mut cancel,
@@ -1256,13 +1256,14 @@ fn content_script_url(recorded: &Url, reported: &Url, initiator: Option<&Url>) -
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#check-a-navigation-response's-adherence-to-x-frame-options
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#check-a-navigation-response's-adherence-to-its-embedder-policy
 // https://w3c.github.io/webappsec-csp/#sandbox
 // https://wicg.github.io/private-network-access/#integration-with-html
 fn commit_frame_load(
     tabs: &TabRegistry,
     site: &crate::site::Site,
-    tab: TabId,
-    frame: FrameId,
+    (tab, frame): (TabId, FrameId),
+    request: &renderer::DialRequest,
     head: &renderer::DialOutcome,
     host: RendererAssignmentId,
     cancel_stream: &mut dyn FnMut(renderer::StreamId),
@@ -1292,7 +1293,9 @@ fn commit_frame_load(
         return true;
     }
     let ancestors = tabs.ancestor_origins(tab, frame);
-    if frame_blocked_by_headers(&head.headers, &head.final_url, &ancestors) {
+    if frame_blocked_by_embedder_policy(request, &head.headers)
+        || frame_blocked_by_headers(&head.headers, &head.final_url, &ancestors)
+    {
         if let renderer::ResponseBody::Streamed(stream) = &head.body {
             cancel_stream(*stream);
         }
@@ -1584,6 +1587,15 @@ fn spawn_window_close(
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps
 fn navigable_popup_url(url: Url) -> Option<Url> {
     matches!(url.scheme(), "about" | "blob" | "http" | "https").then_some(url)
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#check-a-navigation-response's-adherence-to-its-embedder-policy
+fn frame_blocked_by_embedder_policy(
+    request: &renderer::DialRequest,
+    headers: &[(String, String)],
+) -> bool {
+    request.embedder_policy_compatible == Some(true)
+        && !renderer::protocol::cross_origin_embedder_policy(headers).compatible()
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#check-a-navigation-response's-adherence-to-x-frame-options
@@ -4780,6 +4792,40 @@ mod tests {
     // https://w3c.github.io/webappsec-csp/#directive-frame-ancestors
     // https://html.spec.whatwg.org/multipage/document-lifecycle.html#the-x-frame-options-header
     #[test]
+    fn an_isolated_embedder_blocks_a_frame_without_a_compatible_embedder_policy() {
+        let url = url::Url::parse("https://child.test/").expect("url");
+        let mut request = renderer::DialRequest::new(
+            renderer::RequestPolicy::FrameLoad,
+            &url,
+            &url::Url::parse("https://parent.test/")
+                .expect("url")
+                .origin(),
+        );
+        let none: Vec<(String, String)> = Vec::new();
+        let require_corp = vec![(
+            "cross-origin-embedder-policy".to_owned(),
+            "require-corp".to_owned(),
+        )];
+        let credentialless = vec![(
+            "cross-origin-embedder-policy".to_owned(),
+            "credentialless".to_owned(),
+        )];
+        assert!(!super::frame_blocked_by_embedder_policy(&request, &none));
+        request.embedder_policy_compatible = Some(false);
+        assert!(!super::frame_blocked_by_embedder_policy(&request, &none));
+        request.embedder_policy_compatible = Some(true);
+        assert!(super::frame_blocked_by_embedder_policy(&request, &none));
+        assert!(!super::frame_blocked_by_embedder_policy(
+            &request,
+            &require_corp
+        ));
+        assert!(!super::frame_blocked_by_embedder_policy(
+            &request,
+            &credentialless
+        ));
+    }
+
+    #[test]
     fn frame_ancestors_and_xfo_enforce_exact_ancestor_chain() {
         let target = url::Url::parse("https://app.example.test/embed").expect("target");
         let same_origin = target.origin();
@@ -5101,8 +5147,12 @@ mod tests {
             super::commit_frame_load(
                 tabs,
                 site,
-                tab,
-                FrameId::MAIN,
+                (tab, FrameId::MAIN),
+                &renderer::DialRequest::new(
+                    renderer::RequestPolicy::FrameLoad,
+                    &head.final_url,
+                    &head.final_url.origin(),
+                ),
                 head,
                 crate::wire::RendererAssignmentId::new(1),
                 &mut cancel,

@@ -235,6 +235,7 @@ impl NavigationState {
             | TabEvent::HistoryUpdated { .. }
             | TabEvent::HistoryTraversal { .. }
             | TabEvent::LoadStopped
+            | TabEvent::FrameNavigationFailed { .. }
             | TabEvent::NavigationRequested { .. }
             | TabEvent::NavigationResponded { .. }
             | TabEvent::DocumentCommitted { .. }

@@ -164,6 +164,8 @@ enum NavOutcome {
     Loaded,
     KeptDocument,
     Fragment,
+    // https://w3c.github.io/webappsec-csp/#should-block-navigation-request
+    Blocked,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -965,8 +967,13 @@ impl Engine {
                                     |document| document.frame_referrer_policy(container),
                                 ))
                                 .with_sandbox(sandbox);
-                        self.navigate_frame(frame, parent, &navigation);
+                        let outcome = self.navigate_frame(frame, parent, &navigation);
                         self.record_navigation(frame, parent, &navigation, true);
+                        // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationFailed
+                        if outcome == NavOutcome::Blocked {
+                            self.pending_events
+                                .push((frame, BrowserEvent::FrameNavigationFailed));
+                        }
                     }
                 }
                 if let Some(document) = self.frames.get_mut(&parent) {
@@ -1967,6 +1974,15 @@ impl Engine {
             }
             out.push((frame, event));
         }
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation — a failed navigation never finalizes its pending entry.
+        for (frame, event) in &out {
+            if matches!(
+                event,
+                RendererEvent::Browser(BrowserEvent::FrameNavigationFailed)
+            ) {
+                self.pending_entries.remove(frame);
+            }
+        }
         out.extend(
             std::mem::take(&mut self.deferred_events)
                 .into_iter()
@@ -2864,6 +2880,13 @@ impl Engine {
             document.navigate_fragment(&url);
             return NavOutcome::Fragment;
         }
+        // https://w3c.github.io/webappsec-csp/#should-block-navigation-request
+        if self.frame_src_applies(child, &url)
+            && let Some(embedder) = embedder
+            && self.frame_src_blocked(embedder, child, &url)
+        {
+            return NavOutcome::Blocked;
+        }
         if !self.load_frame_url(child, &url, initiator, navigation, required_csp) {
             return NavOutcome::KeptDocument;
         }
@@ -3221,12 +3244,6 @@ impl Engine {
         // https://w3c.github.io/webappsec-csp/#effective-directive-for-a-request
         let embedder = self.runtime.shared.lock().tree.parent(child);
         let check_frame_src = self.frame_src_applies(child, url);
-        if check_frame_src
-            && let Some(embedder) = embedder
-            && self.frame_src_blocked(embedder, child, url)
-        {
-            return false;
-        }
         let frame_gate = self.frame_redirect_gate(check_frame_src, url, embedder);
         match url.scheme() {
             "about" => {
@@ -3320,6 +3337,18 @@ impl Engine {
             .frames
             .get(&initiator)
             .map(|document| document.world().borrow().doc().policy.cross_origin_isolated);
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#check-a-navigation-response's-adherence-to-its-embedder-policy
+        let embedder_isolates = embedder
+            .and_then(|embedder| self.frames.get(&embedder))
+            .is_some_and(|document| {
+                document
+                    .world()
+                    .borrow()
+                    .doc()
+                    .policy
+                    .cross_origin_embedder_policy
+                    .compatible()
+            });
         let partition_key = self.navigation_partition_key(initiator, url, top_level_navigation);
         let ancestor_restricts_mixed_content =
             (!top_level_navigation).then(|| self.ancestor_restricts_mixed_content(child));
@@ -3336,6 +3365,7 @@ impl Engine {
             };
         } else {
             request.ancestor_restricts_mixed_content = ancestor_restricts_mixed_content;
+            request.embedder_policy_compatible = Some(embedder_isolates);
         }
         request.referrer = referrer;
         request.method.clone_from(&navigation.method);
@@ -3684,8 +3714,15 @@ impl Engine {
         navigation: &FrameNavigation,
         replace: bool,
     ) {
-        if self.navigate_frame(chosen, initiator, navigation) == NavOutcome::Loaded {
-            self.record_navigation(chosen, initiator, navigation, replace);
+        match self.navigate_frame(chosen, initiator, navigation) {
+            NavOutcome::Loaded => self.record_navigation(chosen, initiator, navigation, replace),
+            // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationFailed
+            NavOutcome::Blocked => {
+                self.record_navigation(chosen, initiator, navigation, replace);
+                self.pending_events
+                    .push((chosen, BrowserEvent::FrameNavigationFailed));
+            }
+            NavOutcome::KeptDocument | NavOutcome::Fragment => {}
         }
         if let Some(container) = container {
             self.publish_frame_document(container, chosen);

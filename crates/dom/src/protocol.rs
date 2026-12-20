@@ -453,6 +453,8 @@ pub enum BrowserEvent {
     DocumentOpened,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#stop-document-loading
     LoadStopped,
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationFailed — a child navigable's navigation was blocked or its fetch failed, so its document stays.
+    FrameNavigationFailed,
     // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-bindingCalled — the payload is pre-serialized by the page.
     Binding {
         name: String,

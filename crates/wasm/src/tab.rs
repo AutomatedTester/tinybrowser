@@ -173,6 +173,10 @@ fn map_event(event: TabEvent, url: Option<String>) -> Option<FrameEvent> {
         TabEvent::FrameDetached { frame, .. } => (frame, Event::FrameRemoved),
         TabEvent::FrameDomContentLoaded { frame, .. } => (frame, Event::DomContentLoaded),
         TabEvent::FrameLoad { frame, .. } => (frame, Event::Load),
+        TabEvent::FrameNavigationFailed { frame } => (
+            frame,
+            Event::NavigationFailed(format!("{:?}", browser::NavigationFailure::Failed)),
+        ),
         TabEvent::ExceptionThrown {
             text,
             filename,

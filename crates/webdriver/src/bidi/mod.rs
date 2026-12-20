@@ -1719,6 +1719,11 @@ async fn forward_nav_tab_event(
         TabEvent::FrameNavigated { frame, url, .. } => (frame, url, NavStage::Committed),
         TabEvent::FrameDomContentLoaded { frame, url } => (frame, url, NavStage::DomContentLoaded),
         TabEvent::FrameLoad { frame, url } => (frame, url, NavStage::Loaded),
+        TabEvent::FrameNavigationFailed { frame } => (
+            frame,
+            tab.document_url(frame).await.unwrap_or_default(),
+            NavStage::Failed,
+        ),
         TabEvent::Navigated
         | TabEvent::FrameAttached { .. }
         | TabEvent::FrameDetached { .. }
@@ -1773,6 +1778,10 @@ fn committed_frame(event: &TabEvent) -> Option<FrameId> {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one exhaustive match routes every tab event to its BiDi module"
+)]
 async fn forward_tab_event(
     state: &Arc<BidiState>,
     tab_id: TabId,
@@ -1789,6 +1798,7 @@ async fn forward_tab_event(
         | TabEvent::DomContentLoaded
         | TabEvent::Load
         | TabEvent::NavigationFailed(_)
+        | TabEvent::FrameNavigationFailed { .. }
         | TabEvent::FrameNavigated { .. }
         | TabEvent::FrameDomContentLoaded { .. }
         | TabEvent::FrameLoad { .. }) => {

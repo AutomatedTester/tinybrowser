@@ -4468,6 +4468,7 @@ impl Document {
                     && let Some(gate) = req.csp.as_deref()
                     && self.note_frame_redirect(embedder, gate, &outcome.final_url, &req.url)
                 {
+                    self.fail_frame_navigation(Some(embedder));
                 } else {
                     let url = outcome.final_url.clone();
                     self.world.borrow_mut().install_sandbox(sandbox);
@@ -4658,6 +4659,7 @@ impl Document {
             && !ancestors.is_empty()
             && self.note_frame_ancestors_block(embedder, url, policy, ancestors)
         {
+            self.fail_frame_navigation(embedder);
             return;
         }
         // https://w3c.github.io/webappsec-cspee/#process-response
@@ -4681,6 +4683,7 @@ impl Document {
                             domain: Rc::new(RefCell::new(None)),
                         }),
                     );
+                    self.fail_frame_navigation(embedder);
                     return;
                 }
                 crate::csp::RequiredCspDecision::AllowedWithRequired => {
@@ -4946,7 +4949,8 @@ impl Document {
                     }
                 }
             }
-            DialContext::FrameLoad { .. } | DialContext::CspReport => {}
+            DialContext::FrameLoad { embedder, .. } => self.fail_frame_navigation(*embedder),
+            DialContext::CspReport => {}
             DialContext::BlitzResource { id, .. } => {
                 if let Some(request) = self.blitz_requests.remove(id) {
                     self.fail_blitz_request(request);
@@ -6229,6 +6233,13 @@ impl Document {
         &mut self,
     ) -> Vec<(FrameId, Vec<crate::csp::Violation>)> {
         std::mem::take(&mut self.csp.embedder_reports)
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationFailed
+    fn fail_frame_navigation(&mut self, embedder: Option<FrameId>) {
+        if embedder.is_some() {
+            self.record_event(RendererEvent::Browser(BrowserEvent::FrameNavigationFailed));
+        }
     }
 
     // https://www.w3.org/TR/upgrade-insecure-requests/#upgrade-request

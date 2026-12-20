@@ -640,6 +640,9 @@ pub struct DialRequest {
     // https://www.w3.org/TR/mixed-content/#categorize-settings-object — for Destination::Iframe, whether any ancestor navigable restricts mixed content.
     #[serde(default)]
     pub ancestor_restricts_mixed_content: Option<bool>,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#check-a-navigation-response's-adherence-to-its-embedder-policy — for Destination::Iframe, whether the container document's embedder policy is compatible with cross-origin isolation.
+    #[serde(default)]
+    pub embedder_policy_compatible: Option<bool>,
 }
 
 enumerated::enumerated! {
@@ -734,6 +737,7 @@ impl DialRequest {
             header_modifications: Vec::new(),
             required_csp: None,
             ancestor_restricts_mixed_content: None,
+            embedder_policy_compatible: None,
         }
     }
 }
