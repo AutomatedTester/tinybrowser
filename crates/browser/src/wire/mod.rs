@@ -146,6 +146,10 @@ pub enum Command {
     SetTimeZone {
         time_zone: renderer::Override<renderer::TimeZone>,
     },
+    // https://tc39.es/ecma262/#sec-math.random
+    ReseedRandom {
+        seed: u64,
+    },
     // https://w3c.github.io/webdriver-bidi/#module-emulation
     SetEmulation {
         emulation: Box<renderer::Emulation>,

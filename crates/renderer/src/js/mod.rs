@@ -414,6 +414,16 @@ impl DialOptions {
     }
 }
 
+// https://tc39.es/ecma262/#sec-math.random
+// https://prng.di.unimi.it/splitmix64.c
+#[must_use]
+pub const fn derive_random_seed(seed: u64, index: u64) -> u64 {
+    let mut mixed = seed.wrapping_add(index.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    mixed ^ (mixed >> 31)
+}
+
 // https://bellard.org/quickjs/quickjs.html
 #[derive(Clone)]
 pub(crate) struct SharedJsRuntime {
@@ -452,6 +462,13 @@ impl JsRuntimeHandle {
 
     pub(crate) fn set_time_zone(&self, zone: TimeZone) {
         time_zone::write_time_zone(&self.time_zone, zone);
+    }
+
+    // https://tc39.es/ecma262/#sec-math.random
+    pub(crate) fn reseed_random(&self, seed: u64) {
+        if let Some(shared) = self.shared() {
+            shared.reseed_random(seed);
+        }
     }
 
     fn set_limits(&self, worker: bool, clock: &rt::Clock) {
@@ -502,6 +519,13 @@ impl SharedJsRuntime {
     pub(crate) fn collect(&self) {
         if let Some(Ok(runtime)) = self.slot.get() {
             runtime.run_gc();
+        }
+    }
+
+    // https://tc39.es/ecma262/#sec-math.random
+    pub(crate) fn reseed_random(&self, seed: u64) {
+        if let Some(Ok(runtime)) = self.slot.get() {
+            runtime.reseed_random(seed);
         }
     }
 

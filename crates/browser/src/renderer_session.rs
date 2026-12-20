@@ -1209,6 +1209,7 @@ impl Session {
                 | Command::SetViewport { .. }
                 | Command::SetIdentity { .. }
                 | Command::SetTimeZone { .. }
+                | Command::ReseedRandom { .. }
                 | Command::SetEmulation { .. }
                 | Command::SetPageState { .. }
                 | Command::ContentSize { .. }
@@ -1529,6 +1530,21 @@ fn applied(apply: impl FnOnce()) -> Handled {
     Handled::Reply(Reply::Unit(Ok(())))
 }
 
+// https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/service_worker/service_worker_task_queue.cc
+fn execute_service_worker_script(
+    engine: &mut Engine,
+    id: u64,
+    worker: u64,
+    source: &renderer::ScriptSource,
+    timeout_ms: Option<u64>,
+) -> Handled {
+    let timeout = timeout_ms.map(Duration::from_millis);
+    match engine.start_service_worker_execute(id, worker, source.as_ref(), timeout) {
+        Ok(()) => Handled::Deferred,
+        Err(error) => Handled::Reply(Reply::Value(Err(error))),
+    }
+}
+
 fn handle_command(engine: &mut Engine, id: u64, command: Command) -> Handled {
     match command {
         Command::ExecuteScript {
@@ -1551,13 +1567,7 @@ fn handle_command(engine: &mut Engine, id: u64, command: Command) -> Handled {
             worker,
             source,
             timeout_ms,
-        } => {
-            let timeout = timeout_ms.map(Duration::from_millis);
-            match engine.start_service_worker_execute(id, worker, source.as_ref(), timeout) {
-                Ok(()) => Handled::Deferred,
-                Err(error) => Handled::Reply(Reply::Value(Err(error))),
-            }
-        }
+        } => execute_service_worker_script(engine, id, worker, &source, timeout_ms),
         Command::Evaluate { frame, source } => {
             Handled::Reply(Reply::Text(engine.eval_in(frame, &source)))
         }
@@ -1576,6 +1586,7 @@ fn handle_command(engine: &mut Engine, id: u64, command: Command) -> Handled {
         }
         Command::SetIdentity { identity } => applied(|| engine.set_identity(*identity)),
         Command::SetTimeZone { time_zone } => applied(|| engine.set_time_zone(time_zone)),
+        Command::ReseedRandom { seed } => applied(|| engine.reseed_random(seed)),
         Command::SetEmulation { emulation } => applied(|| engine.set_emulation(*emulation)),
         Command::SetPageState { state } => applied(|| engine.set_page_state(state)),
         Command::ContentSize { frame } => {

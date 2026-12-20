@@ -45,7 +45,7 @@ pub use actor::{
 pub use automation::{AutomationSession, AutomationSessionId};
 pub use browser::{
     Browser, BrowserError, BrowserHandle, BrowserLifecycleEvent, BrowserOpenError, BrowserOptions,
-    ExtensionServiceWorker,
+    ExtensionServiceWorker, ReseedRandomError,
 };
 pub use carrier::{RendererCarrier, RendererLink};
 pub use config::{

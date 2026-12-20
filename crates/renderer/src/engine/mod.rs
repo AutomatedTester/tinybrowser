@@ -1636,6 +1636,26 @@ impl Engine {
         }
     }
 
+    // https://tc39.es/ecma262/#sec-math.random
+    pub fn reseed_random(&self, seed: u64) {
+        self.js_runtime
+            .reseed_random(crate::derive_random_seed(seed, 0));
+        let mut index = 1;
+        for worker in self.inline_workers.values() {
+            worker.reseed_random(crate::derive_random_seed(seed, index));
+            index += 1;
+        }
+        self.runtime.worker_dir.with_workers(|workers| {
+            for (id, worker) in workers.iter_mut() {
+                if self.inline_workers.contains_key(id) {
+                    continue;
+                }
+                worker.send_reseed_random(crate::derive_random_seed(seed, index));
+                index += 1;
+            }
+        });
+    }
+
     // https://html.spec.whatwg.org/multipage/interaction.html#system-visibility-state
     pub fn set_page_state(&mut self, state: crate::protocol::PageState) {
         let previous = *self.runtime.page_state.borrow();

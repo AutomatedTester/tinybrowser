@@ -4142,6 +4142,31 @@ impl crate::service_worker::ServiceWorkerPort for LinkServiceWorkerPort {
             }
         })
     }
+
+    // https://tc39.es/ecma262/#sec-math.random
+    fn reseed_random(
+        &self,
+        assignment: RendererAssignmentId,
+        seed: u64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), TabError>> + Send>> {
+        let client = self.client.clone();
+        Box::pin(async move {
+            let reply = client
+                .call(
+                    RendererCall::Command {
+                        assignment,
+                        command: RendererCommand::ReseedRandom { seed },
+                    },
+                    Queue::Data,
+                )
+                .await
+                .map_err(|_| TabError::RendererCrashed)?;
+            match reply.reply {
+                Reply::Unit(result) => result,
+                _ => Err(TabError::ActorStopped),
+            }
+        })
+    }
 }
 
 async fn complete_handshake(

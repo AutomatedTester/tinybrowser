@@ -498,6 +498,10 @@ pub(crate) enum WorkerCommand {
     ServiceWorkerEvent(Box<service_workers::ServiceWorkerEvent>),
     // https://developer.chrome.com/docs/extensions/reference/api — the browser hands a chrome.* event to the extension's worker global
     ExtensionEvent(Box<crate::ExtensionApiEvent>),
+    // https://tc39.es/ecma262/#sec-math.random
+    ReseedRandom {
+        seed: u64,
+    },
     Wake,
     Terminate,
 }
@@ -803,6 +807,11 @@ impl WorkerHandle {
         self.commands.send(queued).is_ok()
     }
 
+    // https://tc39.es/ecma262/#sec-math.random
+    pub(crate) fn send_reseed_random(&mut self, seed: u64) {
+        self.send(WorkerCommand::ReseedRandom { seed });
+    }
+
     pub(crate) fn queue_broadcast(
         &mut self,
         origin: String,
@@ -937,6 +946,11 @@ pub(crate) struct InlineWorker {
 }
 
 impl InlineWorker {
+    // https://tc39.es/ecma262/#sec-math.random
+    pub(crate) fn reseed_random(&self, seed: u64) {
+        self.js_runtime.reseed_random(seed);
+    }
+
     pub(crate) fn new(directory: &Arc<WorkerDirectory>, start: InlineStart) -> Self {
         let js_runtime = SharedJsRuntime::new(directory.time_zone());
         let runtime = directory.thread_runtime(js_runtime.handle());
@@ -1889,6 +1903,9 @@ impl Worker {
                         WorkerTask::Extension(event),
                     );
                 }
+            }
+            WorkerCommand::ReseedRandom { seed } => {
+                self.world.borrow().runtime.js_runtime.reseed_random(seed);
             }
             WorkerCommand::ScriptLoaded { .. } | WorkerCommand::Wake | WorkerCommand::Terminate => {
             }

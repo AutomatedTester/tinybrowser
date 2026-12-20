@@ -1,6 +1,6 @@
 // https://w3c.github.io/ServiceWorker/
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -137,6 +137,13 @@ pub(crate) trait ServiceWorkerPort: Send + Sync {
         &self,
         assignment: RendererAssignmentId,
     ) -> Pin<Box<dyn Future<Output = Result<renderer::ScheduleState, TabError>> + Send>>;
+
+    // https://tc39.es/ecma262/#sec-math.random
+    fn reseed_random(
+        &self,
+        assignment: RendererAssignmentId,
+        seed: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), TabError>> + Send>>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1301,6 +1308,26 @@ impl ServiceWorkerBroker {
             }
         }
         merged
+    }
+
+    // https://tc39.es/ecma262/#sec-math.random
+    pub(crate) async fn reseed_random(self: &Arc<Self>, seed: u64) -> Result<(), TabError> {
+        let targets: BTreeMap<RendererAssignmentId, Arc<dyn ServiceWorkerPort>> = {
+            let state = self.lock();
+            state
+                .hosts
+                .values()
+                .filter_map(|host| {
+                    let port = state.ports.get(&host.assignment.renderer())?.clone();
+                    Some((host.assignment.id(), port))
+                })
+                .collect()
+        };
+        for (index, (assignment, port)) in (0_u64..).zip(targets) {
+            port.reseed_random(assignment, renderer::derive_random_seed(seed, index))
+                .await?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn execute_extension_worker_script(
